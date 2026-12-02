@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Rub=C3=A9n=20Fern=C3=A1ndez?= <129730697+enruben@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 08:48:44 +0100
+Subject: [PATCH 15/25] vulkan: smallk for K = 2 and 6, with the two-wide dot
+ added to an opaque zero like mul_mat_vec
+
+mul_mat_vec adds dot(vec2) to its zeroed accumulator and the compiler contracts
+that add into the fma chain of the dot. Start the two-wide partial from a zero
+the compiler cannot fold, so smallk lowers it to the same chain and stays bit
+exact; then K = 2 and 6 (inkling2 mix() with two and six stacked blocks) use it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp                    | 6 +++---
+ ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_smallk.comp | 6 +++++-
+ 2 files changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 2977c85..9a6a871 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -8210,9 +8210,9 @@ void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_
+ static bool ggml_vk_use_mul_mat_smallk(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+     static const bool disabled = getenv("GGML_VK_DISABLE_SMALLK") != nullptr;
+     return !disabled && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+-           // exact against mul_mat_vec only for one column and these K: with K = 2 and 6 the compiler
+-           // lowers the two-wide dot() of mul_mat_vec differently, and more columns go through mul_mm
+-           src1->ne[1] == 1 && (src0->ne[0] == 3 || src0->ne[0] == 4 || src0->ne[0] == 5 || src0->ne[0] == 7 || src0->ne[0] == 8) &&
++           // exact against mul_mat_vec for one column and K 2..8 (see the two-wide dot() in the shader);
++           // more columns go through mul_mm unless mul_mat_vec takes them
++           src1->ne[1] == 1 && src0->ne[0] >= 2 && src0->ne[0] <= 8 &&
+            ggml_is_contiguous(dst) &&
+            src1->ne[2] % src0->ne[2] == 0 && src1->ne[3] % src0->ne[3] == 0 &&
+            ggml_nelements(dst) >= 2048 &&
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_smallk.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_smallk.comp
+index b14e838..9450fc7 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_smallk.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_smallk.comp
+@@ -36,7 +36,11 @@ float partial(uint first, uint len) {
+                    vec3(b_at(first), b_at(first + 1), b_at(first + 2)));
+     }
+     if (len == 2) {
+-        return dot(vec2(a_at(first), a_at(first + 1)), vec2(b_at(first), b_at(first + 1)));
++        // mul_mat_vec adds this dot() to its zeroed accumulator, and the compiler contracts the add into the
++        // dot's fma chain: start from a zero it cannot see through to get the same chain (p.k <= 8)
++        float acc = float(p.k >> 31);
++        acc += dot(vec2(a_at(first), a_at(first + 1)), vec2(b_at(first), b_at(first + 1)));
++        return acc;
+     }
+     return a_at(first) * b_at(first);
+ }
+-- 
+2.56.1
+

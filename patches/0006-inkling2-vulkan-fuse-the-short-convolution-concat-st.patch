@@ -1,0 +1,345 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Rub=C3=A9n=20Fern=C3=A1ndez?= <129730697+enruben@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 15:19:41 +0100
+Subject: [PATCH 06/25] inkling2, vulkan: fuse the short convolution (concat,
+ state store, ssm_conv, residual add, scale)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../ggml-vulkan/ggml-vulkan-push-constants.h  |   7 ++
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |  15 +++
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 110 +++++++++++++++++-
+ .../ggml-vulkan/vulkan-shaders/shortconv.comp |  47 ++++++++
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |   1 +
+ src/models/inkling2.cpp                       |   7 +-
+ 6 files changed, 184 insertions(+), 3 deletions(-)
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/shortconv.comp
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index fc2baa7..f6a176e 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -713,6 +713,13 @@ struct vk_op_conv_transpose_1d_push_constants {
+     int32_t s0;
+ };
+ 
++struct vk_op_shortconv_push_constants {
++    uint32_t p_nb0; uint32_t p_nb1;
++    uint32_t x_nb0; uint32_t x_nb1;
++    uint32_t n_c;   uint32_t n_t;
++    float scale;
++};
++
+ struct vk_op_control_tail_push_constants {
+     uint32_t ne;
+ };
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 2973f31..0608f9f 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -601,6 +601,19 @@ static constexpr std::initializer_list<ggml_op> clip_rows_pattern { GGML_OP_SQR,
+ static constexpr std::initializer_list<ggml_op> clip_rows_scaled_pattern { GGML_OP_MUL, GGML_OP_SQR, GGML_OP_SUM_ROWS, GGML_OP_SQRT, GGML_OP_SCALE,
+                                                                            GGML_OP_FILL, GGML_OP_DIV, GGML_OP_CLAMP, GGML_OP_MUL };
+ 
++// (cur + ssm_conv(concat(past, cur^T))) * s with the conv state store: the inkling2 short convolution
++static constexpr std::initializer_list<ggml_op> shortconv_pattern { GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_CPY, GGML_OP_SSM_CONV,
++                                                                    GGML_OP_RESHAPE, GGML_OP_ADD, GGML_OP_SCALE };
++
++static constexpr std::initializer_list<std::array<int, 3>> shortconv_edges {
++    { 1, 0, 0 }, // view->src[0]     == concat
++    { 2, 0, 1 }, // cpy->src[0]      == view
++    { 3, 0, 0 }, // ssm_conv->src[0] == concat
++    { 4, 0, 3 }, // reshape->src[0]  == ssm_conv
++    { 5, 1, 4 }, // add->src[1]      == reshape
++    { 6, 0, 5 }, // scale->src[0]    == add
++};
++
+ // (cur - tanh(f)*cur) + tanh(g)*msg: the inkling2 loop control tail
+ static constexpr std::initializer_list<ggml_op> control_tail_pattern { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
+ 
+@@ -1019,6 +1032,7 @@ struct vk_device_struct {
+     vk_pipeline pipeline_sum_rows_f32;
+     vk_pipeline pipeline_clip_rows_f32;
+     vk_pipeline pipeline_control_tail_f32;
++    vk_pipeline pipeline_shortconv_f32;
+     vk_pipeline pipeline_cross_entropy_loss_f32, pipeline_cross_entropy_loss_f32_wg512;
+     vk_pipeline pipeline_cross_entropy_loss_back_f32, pipeline_cross_entropy_loss_back_f32_wg512;
+     vk_pipeline pipeline_fwht_f32[num_fwht_pipelines];
+@@ -1412,6 +1426,7 @@ struct ggml_backend_vk_context {
+     bool fused_hc_post_gate {};
+     bool fused_clip_rows {};
+     bool fused_control_tail {};
++    bool fused_shortconv {};
+     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
+ 
+     // for GGML_VK_PERF_LOGGER
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 3ba6531..dd16f8d 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4023,6 +4023,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     ggml_vk_create_pipeline(device, device->pipeline_argmax_f32, "argmax_f32", argmax_f32_len, argmax_f32_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
+ 
+     ggml_vk_create_pipeline(device, device->pipeline_sum_rows_f32, "sum_rows_f32", sum_rows_f32_len, sum_rows_f32_data, "main", 2, sizeof(vk_op_sum_rows_push_constants), {1, 1, 1}, { device->subgroup_size }, 1, true);
++    ggml_vk_create_pipeline(device, device->pipeline_shortconv_f32, "shortconv_f32", shortconv_f32_len, shortconv_f32_data, "main", 6, sizeof(vk_op_shortconv_push_constants), {256, 1, 1}, {}, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_control_tail_f32, "control_tail_f32", control_tail_f32_len, control_tail_f32_data, "main", 5, sizeof(vk_op_control_tail_push_constants), {256, 1, 1}, {}, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_clip_rows_f32, "clip_rows_f32", clip_rows_f32_len, clip_rows_f32_data, "main", 3, sizeof(vk_op_clip_rows_push_constants), {1, 1, 1}, { device->subgroup_size }, 1, true);
+     ggml_vk_create_pipeline(device, device->pipeline_cross_entropy_loss_f32, "cross_entropy_loss_f32", cross_entropy_loss_f32_len, cross_entropy_loss_f32_data, "main", 3, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
+@@ -13034,6 +13035,34 @@ void ggml_vk_col2im_1d(ggml_backend_vk_context * ctx, vk_context& subctx, const
+     ggml_vk_op_f32(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_COL2IM_1D, std::move(p));
+ }
+ 
++void ggml_vk_shortconv_dispatch_fused(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cgraph * cgraph, int node_idx) {
++    const ggml_tensor * concat = cgraph->nodes[node_idx];
++    const ggml_tensor * cpy    = cgraph->nodes[node_idx + 2];
++    const ggml_tensor * conv   = cgraph->nodes[node_idx + 3];
++    const ggml_tensor * add    = cgraph->nodes[node_idx + 5];
++    ggml_tensor *       dst    = cgraph->nodes[node_idx + 6];
++
++    const ggml_tensor * past = concat->src[0];
++    const ggml_tensor * xt   = concat->src[1];
++
++    vk_pipeline pipeline = ctx->device->pipeline_shortconv_f32;
++    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++
++    vk_op_shortconv_push_constants pc{};
++    pc.p_nb0 = (uint32_t) (past->nb[0] / sizeof(float));
++    pc.p_nb1 = (uint32_t) (past->nb[1] / sizeof(float));
++    pc.x_nb0 = (uint32_t) (xt->nb[0] / sizeof(float));
++    pc.x_nb1 = (uint32_t) (xt->nb[1] / sizeof(float));
++    pc.n_c   = (uint32_t) add->ne[0];
++    pc.n_t   = (uint32_t) add->ne[1];
++    pc.scale = ggml_get_op_params_f32(dst, 0);
++
++    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
++        { ggml_vk_tensor_subbuffer(ctx, past), ggml_vk_tensor_subbuffer(ctx, xt), ggml_vk_tensor_subbuffer(ctx, conv->src[1]),
++          ggml_vk_tensor_subbuffer(ctx, add->src[0]), ggml_vk_tensor_subbuffer(ctx, cpy->src[1]), ggml_vk_tensor_subbuffer(ctx, dst) },
++        pc, { pc.n_c, pc.n_t, 1 });
++}
++
+ void ggml_vk_control_tail_dispatch_fused(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cgraph * cgraph, int node_idx) {
+     const ggml_tensor * tanh_f = cgraph->nodes[node_idx];
+     const ggml_tensor * mul_f  = cgraph->nodes[node_idx + 1];
+@@ -13634,7 +13663,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+ 
+         break;
+     case GGML_OP_CONCAT:
+-        ggml_vk_concat(ctx, compute_ctx, src0, src1, node);
++        if (ctx->fused_shortconv) {
++            ggml_vk_shortconv_dispatch_fused(ctx, compute_ctx, cgraph, node_idx);
++        } else {
++            ggml_vk_concat(ctx, compute_ctx, src0, src1, node);
++        }
+ 
+         break;
+     case GGML_OP_UPSCALE:
+@@ -15336,6 +15369,58 @@ bool ggml_vk_can_fuse_rms_norm_set_rows(ggml_backend_vk_context * ctx, const str
+     return true;
+ }
+ 
++bool ggml_vk_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b, bool elementwise);
++
++bool ggml_vk_can_fuse_shortconv(const struct ggml_cgraph * cgraph, int node_idx) {
++    if (!ggml_can_fuse_subgraph(cgraph, node_idx, shortconv_pattern, { node_idx + 2, node_idx + 6 }) ||
++        !ggml_check_edges(cgraph, node_idx, shortconv_edges)) {
++        return false;
++    }
++    const ggml_tensor * concat = cgraph->nodes[node_idx];
++    const ggml_tensor * view   = cgraph->nodes[node_idx + 1];
++    const ggml_tensor * cpy    = cgraph->nodes[node_idx + 2];
++    const ggml_tensor * conv   = cgraph->nodes[node_idx + 3];
++    const ggml_tensor * add    = cgraph->nodes[node_idx + 4 + 1];
++    const ggml_tensor * scale  = cgraph->nodes[node_idx + 6];
++    const ggml_tensor * past   = concat->src[0];
++    const ggml_tensor * xt     = concat->src[1];
++    const ggml_tensor * w      = conv->src[1];
++    const ggml_tensor * cur    = add->src[0];
++    const ggml_tensor * state  = cpy->src[1];
++    const int64_t n_c = add->ne[0];
++    const int64_t n_t = add->ne[1];
++
++    // one sequence, 4 taps, concat over time, an unbiased scale
++    if (ggml_get_op_params_i32(concat, 0) != 0 || concat->ne[2] != 1 || concat->ne[3] != 1 ||
++        past->ne[0] != 3 || past->ne[1] != n_c || xt->ne[0] != n_t || xt->ne[1] != n_c ||
++        w->ne[0] != 4 || w->ne[1] != n_c || !ggml_is_contiguous(w) ||
++        ggml_get_op_params_f32(scale, 1) != 0.0f) {
++        return false;
++    }
++    // the state view keeps the last 3 inputs: [3, C] into a contiguous [3*C]
++    if (view->ne[0] != 3 || view->ne[1] != n_c || view->view_offs != concat->view_offs + (size_t) n_t * concat->nb[0] ||
++        view->nb[1] != concat->nb[1] || !ggml_is_contiguous(state) || ggml_nelements(state) != 3 * n_c) {
++        return false;
++    }
++    // the residual is cur [C, T], contiguous, and the output has its shape
++    if (!ggml_is_contiguous(cur) || cur->ne[0] != n_c || cur->ne[1] != n_t || ggml_nrows(cur) != n_t ||
++        !ggml_are_same_shape(add, cur) || !ggml_are_same_shape(scale, add) || !ggml_is_contiguous(scale)) {
++        return false;
++    }
++    const ggml_tensor * f32s[] = { concat, past, xt, w, cur, state, cpy, conv, add, scale };
++    for (const ggml_tensor * t : f32s) {
++        if (t->type != GGML_TYPE_F32) {
++            return false;
++        }
++    }
++    // the state write must not touch what the threads still read
++    if (ggml_vk_tensors_overlap(state, past, false) || ggml_vk_tensors_overlap(state, xt, false) ||
++        ggml_vk_tensors_overlap(state, cur, false)) {
++        return false;
++    }
++    return true;
++}
++
+ bool ggml_vk_can_fuse_control_tail(const struct ggml_cgraph * cgraph, int node_idx) {
+     if (!ggml_can_fuse_subgraph(cgraph, node_idx, control_tail_pattern, { node_idx + 5 }) ||
+         !ggml_check_edges(cgraph, node_idx, control_tail_edges)) {
+@@ -15761,6 +15846,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         ctx->fused_hc_post_gate = false;
+         ctx->fused_clip_rows = false;
+         ctx->fused_control_tail = false;
++        ctx->fused_shortconv = false;
+         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
+         const char *fusion_string {};
+         if (!ctx->device->disable_fusion) {
+@@ -15775,6 +15861,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 fusion_string = "CLIP_ROWS";
+                 // a row reduction: the output must not alias any input
+                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
++            } else if (ggml_vk_can_fuse_shortconv(cgraph, i)) {
++                ctx->num_additional_fused_ops = shortconv_pattern.size() - 1;
++                ctx->fused_shortconv = true;
++                fusion_string = "SHORTCONV";
++                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+             } else if (ggml_vk_can_fuse_control_tail(cgraph, i)) {
+                 ctx->num_additional_fused_ops = control_tail_pattern.size() - 1;
+                 ctx->fused_control_tail = true;
+@@ -16017,6 +16108,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 ctx->fused_hc_post_gate = false;
+                 ctx->fused_clip_rows = false;
+                 ctx->fused_control_tail = false;
++                ctx->fused_shortconv = false;
+                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
+                 fusion_string = nullptr;
+             }
+@@ -16293,6 +16385,11 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+             keep_pattern(clip_rows_scaled_pattern);
+             continue;
+         }
++        if (match_pattern(shortconv_pattern, first_unused)) {
++            add_pattern_alloc_deps(shortconv_pattern, first_unused + (int) shortconv_pattern.size() - 1);
++            keep_pattern(shortconv_pattern);
++            continue;
++        }
+         if (match_pattern(control_tail_pattern, first_unused)) {
+             add_pattern_alloc_deps(control_tail_pattern, first_unused + (int) control_tail_pattern.size() - 1);
+             keep_pattern(control_tail_pattern);
+@@ -16340,6 +16437,14 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+                 }
+                 return false;
+             };
++            auto const &in_shortconv_pattern = [&](int n) -> bool {
++                for (int o = 0; o < (int) shortconv_pattern.size(); ++o) {
++                    if (n - o >= 0 && match_pattern(shortconv_pattern, n - o)) {
++                        return true;
++                    }
++                }
++                return false;
++            };
+             if (match_pattern(topk_moe_early_softmax_norm, j) ||
+                 match_pattern(topk_moe_sigmoid_norm_bias, j) ||
+                 match_pattern(topk_moe_sqrt_softplus_norm_bias, j) ||
+@@ -16355,7 +16460,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+                 match_pattern(hc_post_gate_pattern, j) ||
+                 match_pattern(clip_rows_scaled_pattern, j) ||
+                 match_pattern(clip_rows_pattern, j) ||
+-                in_control_tail_pattern(j)) {
++                in_control_tail_pattern(j) ||
++                in_shortconv_pattern(j)) {
+                 continue;
+             }
+             bool ok = true;
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/shortconv.comp b/ggml/src/ggml-vulkan/vulkan-shaders/shortconv.comp
+new file mode 100644
+index 0000000..9dbcbcd
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/shortconv.comp
+@@ -0,0 +1,47 @@
++#version 450
++
++#extension GL_EXT_control_flow_attributes : enable
++
++// Fused inkling2 causal short convolution with residual, for 4 taps and one sequence:
++//   x = concat(past [3, C], cur^T [T, C]), state = x[T..T+2, :], y = (cur + ssm_conv(x, w)) * s
++// The window sum uses the same dot() as ssm_conv.comp, so the result matches the unfused ops.
++layout (binding = 0) readonly  buffer P {float data_p[];};   // past, element (j, c) at j*p_nb0 + c*p_nb1
++layout (binding = 1) readonly  buffer X {float data_x[];};   // cur^T, element (t, c) at t*x_nb0 + c*x_nb1
++layout (binding = 2) readonly  buffer W {float data_w[];};   // weight [4, C]
++layout (binding = 3) readonly  buffer R {float data_r[];};   // residual cur [C, T], contiguous
++layout (binding = 4) writeonly buffer S {float data_s[];};   // new state [3, C], contiguous
++layout (binding = 5) writeonly buffer D {float data_d[];};   // output [C, T], contiguous
++
++layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
++
++layout (push_constant) uniform parameter {
++    uint p_nb0; uint p_nb1;
++    uint x_nb0; uint x_nb1;
++    uint n_c;   uint n_t;
++    float scale;
++} p;
++
++float x_at(uint j, uint c) {
++    return j < 3 ? data_p[j * p.p_nb0 + c * p.p_nb1] : data_x[(j - 3) * p.x_nb0 + c * p.x_nb1];
++}
++
++void main() {
++    const uint c = gl_GlobalInvocationID.x;
++    const uint t = gl_GlobalInvocationID.y;
++    if (c >= p.n_c || t >= p.n_t) {
++        return;
++    }
++
++    const float sum = dot(vec4(x_at(t, c), x_at(t + 1, c), x_at(t + 2, c), x_at(t + 3, c)),
++                          vec4(data_w[c * 4], data_w[c * 4 + 1], data_w[c * 4 + 2], data_w[c * 4 + 3]));
++
++    // no precise: it would propagate into the dot() and change how it lowers; an add and a multiply cannot contract
++    data_d[t * p.n_c + c] = (data_r[t * p.n_c + c] + sum) * p.scale;
++
++    // the last token keeps the newest 3 inputs of its channel
++    if (t == p.n_t - 1) {
++        [[unroll]] for (uint j = 0; j < 3; ++j) {
++            data_s[c * 3 + j] = x_at(p.n_t + j, c);
++        }
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index 973afd3..cf578aa 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1110,6 +1110,7 @@ void process_shaders() {
+ 
+     string_to_spv("clip_rows_f32", "clip_rows.comp", {});
+     string_to_spv("control_tail_f32", "control_tail.comp", {});
++    string_to_spv("shortconv_f32", "shortconv.comp", {});
+ 
+     string_to_spv("snake_f32",  "snake.comp", {{"DATA_A_F32", "1"},  {"A_TYPE", "float"},     {"D_TYPE", "float"}});
+     string_to_spv("snake_f16",  "snake.comp", {{"DATA_A_F16", "1"},  {"A_TYPE", "float16_t"}, {"D_TYPE", "float16_t"}});
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index c8e28c5..12c5604 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -252,7 +252,12 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
+         }
+     }
+ 
+-    return ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1));
++    out = ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1));
++    if (!dynamic) {
++        // right after the state store, so the whole convolution is contiguous in the graph and a backend can fuse it
++        ggml_build_forward_expand(gf, out);
++    }
++    return out;
+ }
+ 
+ // mix a cross-pass message into a looped layer input: (1 - forget)*cur + gain*message, both gated on cur and message
+-- 
+2.56.1
+

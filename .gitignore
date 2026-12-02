@@ -1,0 +1,6 @@
+llama.cpp/
+models/
+*.gguf
+*.ok
+*.tmp
+.venv/

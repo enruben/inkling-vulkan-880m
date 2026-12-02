@@ -1,0 +1,282 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Rub=C3=A9n=20Fern=C3=A1ndez?= <129730697+enruben@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 15:03:24 +0100
+Subject: [PATCH 04/25] inkling2, vulkan: fuse the loop control tail (tanh,
+ mul, sub, tanh, mul, add)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../ggml-vulkan/ggml-vulkan-push-constants.h  |  4 ++
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      | 13 ++++
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 66 ++++++++++++++++++-
+ .../vulkan-shaders/control_tail.comp          | 38 +++++++++++
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |  1 +
+ src/models/inkling2.cpp                       |  9 ++-
+ 6 files changed, 128 insertions(+), 3 deletions(-)
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/control_tail.comp
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index 1e26934..fc2baa7 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -713,6 +713,10 @@ struct vk_op_conv_transpose_1d_push_constants {
+     int32_t s0;
+ };
+ 
++struct vk_op_control_tail_push_constants {
++    uint32_t ne;
++};
++
+ struct vk_op_clip_rows_push_constants {
+     uint32_t n_cols;
+     uint32_t n_rows;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index e3d90e9..2973f31 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -601,6 +601,17 @@ static constexpr std::initializer_list<ggml_op> clip_rows_pattern { GGML_OP_SQR,
+ static constexpr std::initializer_list<ggml_op> clip_rows_scaled_pattern { GGML_OP_MUL, GGML_OP_SQR, GGML_OP_SUM_ROWS, GGML_OP_SQRT, GGML_OP_SCALE,
+                                                                            GGML_OP_FILL, GGML_OP_DIV, GGML_OP_CLAMP, GGML_OP_MUL };
+ 
++// (cur - tanh(f)*cur) + tanh(g)*msg: the inkling2 loop control tail
++static constexpr std::initializer_list<ggml_op> control_tail_pattern { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
++
++static constexpr std::initializer_list<std::array<int, 3>> control_tail_edges {
++    { 1, 0, 0 }, // mul->src[0] == tanh (forget)
++    { 2, 1, 1 }, // sub->src[1] == mul
++    { 4, 0, 3 }, // mul->src[0] == tanh (gain)
++    { 5, 0, 2 }, // add->src[0] == sub
++    { 5, 1, 4 }, // add->src[1] == mul
++};
++
+ static constexpr std::initializer_list<std::array<int, 3>> clip_rows_edges {
+     { 1, 0, 0 }, // sum_rows->src[0] == sqr
+     { 2, 0, 1 }, // sqrt->src[0]     == sum_rows
+@@ -1007,6 +1018,7 @@ struct vk_device_struct {
+     vk_pipeline pipeline_topk_radix_qsa; // qwen4 QSA indexer fusion (f16 mask)
+     vk_pipeline pipeline_sum_rows_f32;
+     vk_pipeline pipeline_clip_rows_f32;
++    vk_pipeline pipeline_control_tail_f32;
+     vk_pipeline pipeline_cross_entropy_loss_f32, pipeline_cross_entropy_loss_f32_wg512;
+     vk_pipeline pipeline_cross_entropy_loss_back_f32, pipeline_cross_entropy_loss_back_f32_wg512;
+     vk_pipeline pipeline_fwht_f32[num_fwht_pipelines];
+@@ -1399,6 +1411,7 @@ struct ggml_backend_vk_context {
+     bool fused_topk_qsa {};
+     bool fused_hc_post_gate {};
+     bool fused_clip_rows {};
++    bool fused_control_tail {};
+     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
+ 
+     // for GGML_VK_PERF_LOGGER
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index cb1af24..505df69 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4023,6 +4023,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     ggml_vk_create_pipeline(device, device->pipeline_argmax_f32, "argmax_f32", argmax_f32_len, argmax_f32_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
+ 
+     ggml_vk_create_pipeline(device, device->pipeline_sum_rows_f32, "sum_rows_f32", sum_rows_f32_len, sum_rows_f32_data, "main", 2, sizeof(vk_op_sum_rows_push_constants), {1, 1, 1}, { device->subgroup_size }, 1, true);
++    ggml_vk_create_pipeline(device, device->pipeline_control_tail_f32, "control_tail_f32", control_tail_f32_len, control_tail_f32_data, "main", 5, sizeof(vk_op_control_tail_push_constants), {256, 1, 1}, {}, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_clip_rows_f32, "clip_rows_f32", clip_rows_f32_len, clip_rows_f32_data, "main", 3, sizeof(vk_op_clip_rows_push_constants), {1, 1, 1}, { device->subgroup_size }, 1, true);
+     ggml_vk_create_pipeline(device, device->pipeline_cross_entropy_loss_f32, "cross_entropy_loss_f32", cross_entropy_loss_f32_len, cross_entropy_loss_f32_data, "main", 3, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_cross_entropy_loss_f32_wg512, "cross_entropy_loss_f32_wg512", cross_entropy_loss_f32_len, cross_entropy_loss_f32_data, "main", 3, sizeof(vk_op_push_constants), {1, 1, 1}, { 512 }, 1);
+@@ -13033,6 +13034,23 @@ void ggml_vk_col2im_1d(ggml_backend_vk_context * ctx, vk_context& subctx, const
+     ggml_vk_op_f32(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_COL2IM_1D, std::move(p));
+ }
+ 
++void ggml_vk_control_tail_dispatch_fused(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cgraph * cgraph, int node_idx) {
++    const ggml_tensor * tanh_f = cgraph->nodes[node_idx];
++    const ggml_tensor * mul_f  = cgraph->nodes[node_idx + 1];
++    const ggml_tensor * tanh_g = cgraph->nodes[node_idx + 3];
++    const ggml_tensor * mul_g  = cgraph->nodes[node_idx + 4];
++    ggml_tensor *       dst    = cgraph->nodes[node_idx + 5];
++
++    vk_pipeline pipeline = ctx->device->pipeline_control_tail_f32;
++    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++
++    const uint32_t ne = (uint32_t) ggml_nelements(dst);
++    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
++        { ggml_vk_tensor_subbuffer(ctx, tanh_f->src[0]), ggml_vk_tensor_subbuffer(ctx, mul_f->src[1]),
++          ggml_vk_tensor_subbuffer(ctx, tanh_g->src[0]), ggml_vk_tensor_subbuffer(ctx, mul_g->src[1]),
++          ggml_vk_tensor_subbuffer(ctx, dst) }, vk_op_control_tail_push_constants{ ne }, { ne, 1, 1 });
++}
++
+ // one workgroup per row, the same reduction as sum_rows
+ void ggml_vk_clip_rows_dispatch_fused(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cgraph * cgraph, int node_idx, bool scaled) {
+     const int o = scaled ? 1 : 0;
+@@ -13730,6 +13748,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+             ggml_vk_topk_moe(ctx, compute_ctx, cgraph, node_idx);
+             break;
+         }
++        if (ctx->fused_control_tail) {
++            ggml_vk_control_tail_dispatch_fused(ctx, compute_ctx, cgraph, node_idx);
++            break;
++        }
+         if (ctx->num_additional_fused_ops) {
+             ggml_vk_unary_mul(ctx, compute_ctx, cgraph, node_idx);
+             break;
+@@ -15314,6 +15336,34 @@ bool ggml_vk_can_fuse_rms_norm_set_rows(ggml_backend_vk_context * ctx, const str
+     return true;
+ }
+ 
++bool ggml_vk_can_fuse_control_tail(const struct ggml_cgraph * cgraph, int node_idx) {
++    if (!ggml_can_fuse_subgraph(cgraph, node_idx, control_tail_pattern, { node_idx + 5 }) ||
++        !ggml_check_edges(cgraph, node_idx, control_tail_edges)) {
++        return false;
++    }
++    const ggml_tensor * tanh_f = cgraph->nodes[node_idx];
++    const ggml_tensor * mul_f  = cgraph->nodes[node_idx + 1];
++    const ggml_tensor * sub    = cgraph->nodes[node_idx + 2];
++    const ggml_tensor * tanh_g = cgraph->nodes[node_idx + 3];
++    const ggml_tensor * mul_g  = cgraph->nodes[node_idx + 4];
++    const ggml_tensor * add    = cgraph->nodes[node_idx + 5];
++    if (ggml_get_unary_op(tanh_f) != GGML_UNARY_OP_TANH || ggml_get_unary_op(tanh_g) != GGML_UNARY_OP_TANH) {
++        return false;
++    }
++    // cur is the minuend and the factor of the forget product
++    if (sub->src[0] != mul_f->src[1]) {
++        return false;
++    }
++    // every operand has the output shape: no broadcast, contiguous f32
++    const ggml_tensor * ops[] = { tanh_f->src[0], mul_f->src[1], tanh_g->src[0], mul_g->src[1], tanh_f, mul_f, sub, tanh_g, mul_g, add };
++    for (const ggml_tensor * t : ops) {
++        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || !ggml_are_same_shape(t, add)) {
++            return false;
++        }
++    }
++    return true;
++}
++
+ bool ggml_vk_can_fuse_clip_rows(const struct ggml_cgraph * cgraph, int node_idx, bool scaled) {
+     const auto & pattern = scaled ? clip_rows_scaled_pattern : clip_rows_pattern;
+     const int o = scaled ? 1 : 0;
+@@ -15694,6 +15744,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         ctx->fused_topk_qsa = false;
+         ctx->fused_hc_post_gate = false;
+         ctx->fused_clip_rows = false;
++        ctx->fused_control_tail = false;
+         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
+         const char *fusion_string {};
+         if (!ctx->device->disable_fusion) {
+@@ -15708,6 +15759,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 fusion_string = "CLIP_ROWS";
+                 // a row reduction: the output must not alias any input
+                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
++            } else if (ggml_vk_can_fuse_control_tail(cgraph, i)) {
++                ctx->num_additional_fused_ops = control_tail_pattern.size() - 1;
++                ctx->fused_control_tail = true;
++                fusion_string = "CONTROL_TAIL";
++                // each thread reads all its inputs before it writes its output
++                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, true);
+             } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_ADD })) {
+                 ctx->num_additional_fused_ops = 2;
+                 fusion_string = "MUL_MAT_ADD_ADD";
+@@ -15943,6 +16000,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 ctx->fused_topk_qsa = false;
+                 ctx->fused_hc_post_gate = false;
+                 ctx->fused_clip_rows = false;
++                ctx->fused_control_tail = false;
+                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
+                 fusion_string = nullptr;
+             }
+@@ -16219,6 +16277,11 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+             keep_pattern(clip_rows_scaled_pattern);
+             continue;
+         }
++        if (match_pattern(control_tail_pattern, first_unused)) {
++            add_pattern_alloc_deps(control_tail_pattern, first_unused + (int) control_tail_pattern.size() - 1);
++            keep_pattern(control_tail_pattern);
++            continue;
++        }
+         if (match_pattern(clip_rows_pattern, first_unused)) {
+             add_pattern_alloc_deps(clip_rows_pattern, first_unused + (int) clip_rows_pattern.size() - 1);
+             keep_pattern(clip_rows_pattern);
+@@ -16266,7 +16329,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+                 match_pattern(rope_view_set_rows_pattern, j) ||
+                 match_pattern(hc_post_gate_pattern, j) ||
+                 match_pattern(clip_rows_scaled_pattern, j) ||
+-                match_pattern(clip_rows_pattern, j)) {
++                match_pattern(clip_rows_pattern, j) ||
++                match_pattern(control_tail_pattern, j)) {
+                 continue;
+             }
+             bool ok = true;
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/control_tail.comp b/ggml/src/ggml-vulkan/vulkan-shaders/control_tail.comp
+new file mode 100644
+index 0000000..69d16e3
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/control_tail.comp
+@@ -0,0 +1,38 @@
++#version 450
++
++// Fused inkling2 loop control tail: (cur - tanh(f)*cur) + tanh(g)*msg
++// Matches the unfused TANH, MUL, SUB, TANH, MUL and ADD shaders: every intermediate is rounded to f32.
++layout (binding = 0) readonly  buffer F {float data_f[];};
++layout (binding = 1) readonly  buffer C {float data_c[];};
++layout (binding = 2) readonly  buffer G {float data_g[];};
++layout (binding = 3) readonly  buffer M {float data_m[];};
++layout (binding = 4) writeonly buffer D {float data_d[];};
++
++layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
++
++layout (push_constant) uniform parameter {
++    uint ne;
++} p;
++
++// the same expression as op_tanh in unary.comp
++float op_tanh(float x) {
++    return 1.0f - 2.0f / (exp(2.0f*x) + 1.0f);
++}
++
++void main() {
++    const uint i = gl_GlobalInvocationID.y * gl_NumWorkGroups.x * gl_WorkGroupSize.x + gl_GlobalInvocationID.x;
++    if (i >= p.ne) {
++        return;
++    }
++
++    const float forget = op_tanh(data_f[i]);
++    const float gain   = op_tanh(data_g[i]);
++    const float cur    = data_c[i];
++
++    // precise stops the products from contracting into the sub and the add
++    precise float kept  = forget * cur;
++    precise float left  = cur - kept;
++    precise float added = gain * data_m[i];
++    precise float y     = left + added;
++    data_d[i] = y;
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index de69a9a..973afd3 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1109,6 +1109,7 @@ void process_shaders() {
+     string_to_spv("col2im_1d_bf16", "col2im_1d.comp", {{"DATA_A_BF16", "1"}, {"A_TYPE", "uint16_t"},  {"D_TYPE", "uint16_t"}});
+ 
+     string_to_spv("clip_rows_f32", "clip_rows.comp", {});
++    string_to_spv("control_tail_f32", "control_tail.comp", {});
+ 
+     string_to_spv("snake_f32",  "snake.comp", {{"DATA_A_F32", "1"},  {"A_TYPE", "float"},     {"D_TYPE", "float"}});
+     string_to_spv("snake_f16",  "snake.comp", {{"DATA_A_F16", "1"},  {"A_TYPE", "float16_t"}, {"D_TYPE", "float16_t"}});
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index a3325d2..c8e28c5 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -260,8 +260,13 @@ ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tenso
+     ggml_tensor * gate = ggml_concat(ctx0, ggml_rms_norm(ctx0, cur, 1e-6f), ggml_rms_norm(ctx0, message, 1e-6f), 0);
+     gate = build_lora_mm(loop.ctrl_down[ctrl], gate);
+ 
+-    ggml_tensor * gain   = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_gain[ctrl],   gate));
+-    ggml_tensor * forget = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_forget[ctrl], gate));
++    ggml_tensor * gain   = build_lora_mm(loop.ctrl_gain[ctrl],   gate);
++    ggml_tensor * forget = build_lora_mm(loop.ctrl_forget[ctrl], gate);
++    // both projections first, so the elementwise tail below is contiguous in the graph and a backend can fuse it
++    ggml_build_forward_expand(gf, gain);
++    ggml_build_forward_expand(gf, forget);
++    gain   = ggml_tanh(ctx0, gain);
++    forget = ggml_tanh(ctx0, forget);
+ 
+     return ggml_add(ctx0, ggml_sub(ctx0, cur, ggml_mul(ctx0, forget, cur)), ggml_mul(ctx0, gain, message));
+ }
+-- 
+2.56.1
+

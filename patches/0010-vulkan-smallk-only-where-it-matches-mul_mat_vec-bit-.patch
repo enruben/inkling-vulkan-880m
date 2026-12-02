@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Rub=C3=A9n=20Fern=C3=A1ndez?= <129730697+enruben@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 21:47:48 +0100
+Subject: [PATCH 10/25] vulkan: smallk only where it matches mul_mat_vec bit
+ for bit (one column, K 3, 4, 5, 7, 8)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 06788b5..bb5e50e 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -8204,7 +8204,10 @@ void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_
+ static bool ggml_vk_use_mul_mat_smallk(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+     static const bool disabled = getenv("GGML_VK_DISABLE_SMALLK") != nullptr;
+     return !disabled && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+-           src0->ne[0] <= 8 && ggml_is_contiguous(dst) &&
++           // exact against mul_mat_vec only for one column and these K: with K = 2 and 6 the compiler
++           // lowers the two-wide dot() of mul_mat_vec differently, and more columns go through mul_mm
++           src1->ne[1] == 1 && (src0->ne[0] == 3 || src0->ne[0] == 4 || src0->ne[0] == 5 || src0->ne[0] == 7 || src0->ne[0] == 8) &&
++           ggml_is_contiguous(dst) &&
+            src1->ne[2] % src0->ne[2] == 0 && src1->ne[3] % src0->ne[3] == 0 &&
+            ggml_nelements(dst) >= 2048 &&
+            src1->ne[2] * src1->ne[3] <= 65535 && src1->ne[1] <= 65535;
+-- 
+2.56.1
+

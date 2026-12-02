@@ -1,0 +1,171 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Rub=C3=A9n=20Fern=C3=A1ndez?= <129730697+enruben@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 09:22:27 +0100
+Subject: [PATCH 16/25] vulkan: skip the CONT of a strided view that feeds a
+ smallk MUL_MAT (cont_smallk)
+
+inkling2 mix() multiplies cont(transpose(states)) by the scores. smallk reads
+src0 with its strides, so the copy is not needed: graph_optimize moves the CONT
+right before its only consumer and groups the two, and the fused dispatch runs
+smallk on the view. The values read are the same, so the result is identical.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h |  1 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp     | 86 ++++++++++++++++++++++++
+ 2 files changed, 87 insertions(+)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 6e87df6..2fd0b31 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1477,6 +1477,7 @@ struct ggml_backend_vk_context {
+     bool fused_situ {};
+     bool fused_moe_wsum {};
+     bool fused_moe_wsum_s {};
++    bool fused_cont_smallk {};
+     bool fused_rel_bias_mask {};
+     bool fused_rel_bias_sink {};
+     bool fused_shortconv {};
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 9a6a871..4599375 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -13897,6 +13897,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+     case GGML_OP_CPY:
+     case GGML_OP_CONT:
+     case GGML_OP_DUP:
++        if (ctx->fused_cont_smallk) {
++            const ggml_tensor * mm = cgraph->nodes[node_idx + 1];
++            ggml_vk_mul_mat_smallk(ctx, compute_ctx, src0, mm->src[1], cgraph->nodes[node_idx + 1]);
++            break;
++        }
+         if (ctx->fused_rel_bias_mask) {
+             ggml_vk_rel_bias_mask_dispatch_fused(ctx, compute_ctx, cgraph, node_idx);
+             break;
+@@ -15660,6 +15665,26 @@ bool ggml_vk_can_fuse_rel_bias_mask(const ggml_backend_vk_context * ctx, const s
+     return !ggml_vk_tensors_overlap(dst, proj, false) && !ggml_vk_tensors_overlap(dst, sinks, false);
+ }
+ 
++// CONT of a strided f32 view right before the MUL_MAT that consumes it, when that MUL_MAT goes through smallk:
++// smallk reads the view with its strides and the copy is skipped (inkling2 mix(): cont(transpose(states)))
++bool ggml_vk_can_fuse_cont_smallk(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
++    if (node_idx + 1 >= cgraph->n_nodes) {
++        return false;
++    }
++    const ggml_tensor * cont = cgraph->nodes[node_idx];
++    const ggml_tensor * mm   = cgraph->nodes[node_idx + 1];
++    // ggml_can_fuse wants the same shape along the chain (elementwise ops): the subgraph check only wants
++    // the CONT to be used by the MUL_MAT alone
++    if (cont->op != GGML_OP_CONT || mm->op != GGML_OP_MUL_MAT || mm->src[0] != cont ||
++        !ggml_can_fuse_subgraph(cgraph, node_idx, { GGML_OP_CONT, GGML_OP_MUL_MAT }, { node_idx + 1 })) {
++        return false;
++    }
++    const ggml_tensor * view = cont->src[0];
++    return view->type == GGML_TYPE_F32 && ggml_are_same_shape(view, cont) &&
++           ggml_vk_use_mul_mat_smallk(view, mm->src[1], mm) &&
++           !ggml_vk_tensors_overlap(mm, view, false) && !ggml_vk_tensors_overlap(mm, mm->src[1], false);
++}
++
+ // MoE expert reduction: [MUL(experts, scale)], MUL(., weights), n_k VIEWs of it (one per expert, in order), and the
+ // n_k - 1 ADDs that sum them in that order. Returns the number of additional fused ops, 0 if it does not match.
+ int ggml_vk_can_fuse_moe_wsum(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx, bool & has_s) {
+@@ -16200,6 +16225,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         ctx->fused_situ = false;
+         ctx->fused_moe_wsum = false;
+         ctx->fused_moe_wsum_s = false;
++        ctx->fused_cont_smallk = false;
+         ctx->fused_rel_bias_mask = false;
+         ctx->fused_rel_bias_sink = false;
+         ctx->fused_shortconv = false;
+@@ -16222,6 +16248,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 ctx->fused_shortconv = true;
+                 fusion_string = "SHORTCONV";
+                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
++            } else if (ggml_vk_can_fuse_cont_smallk(ctx, cgraph, i)) {
++                ctx->num_additional_fused_ops = 1;
++                ctx->fused_cont_smallk = true;
++                fusion_string = "CONT_SMALLK";
++                // one invocation per output reads a whole row of the view
++                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+             } else if (ggml_vk_can_fuse_rel_bias_mask(ctx, cgraph, i, true)) {
+                 ctx->num_additional_fused_ops = rel_bias_sink_pattern.size() - 1;
+                 ctx->fused_rel_bias_mask = true;
+@@ -16493,6 +16525,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 ctx->fused_situ = false;
+                 ctx->fused_moe_wsum = false;
+                 ctx->fused_moe_wsum_s = false;
++                ctx->fused_cont_smallk = false;
+                 ctx->fused_rel_bias_mask = false;
+                 ctx->fused_rel_bias_sink = false;
+                 ctx->fused_shortconv = false;
+@@ -16616,6 +16649,48 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+         return;
+     }
+ 
++    // a CONT whose only consumer is a smallk MUL_MAT: move it right before that MUL_MAT so the two can fuse
++    // (see ggml_vk_can_fuse_cont_smallk). Nothing in between reads the CONT, and its source stays allocated
++    // until the moved CONT runs, because the allocator follows the node order.
++    std::vector<std::pair<const ggml_tensor *, const ggml_tensor *>> cont_smallk;
++    if (!ctx->device->disable_fusion) {
++        std::unordered_map<const ggml_tensor *, std::pair<int, int>> uses;  // tensor -> (count, last consumer)
++        for (int i = 0; i < graph->n_nodes; ++i) {
++            for (uint32_t s = 0; s < GGML_MAX_SRC; ++s) {
++                if (graph->nodes[i]->src[s]) {
++                    auto & u = uses[graph->nodes[i]->src[s]];
++                    u.first++;
++                    u.second = i;
++                }
++            }
++        }
++        for (int i = 0; i < graph->n_nodes; ++i) {
++            const ggml_tensor * cont = graph->nodes[i];
++            auto u = uses.find(cont);
++            if (cont->op != GGML_OP_CONT || (cont->flags & GGML_TENSOR_FLAG_OUTPUT) || u == uses.end() || u->second.first != 1) {
++                continue;
++            }
++            const ggml_tensor * mm = graph->nodes[u->second.second];
++            if (mm->op == GGML_OP_MUL_MAT && mm->src[0] == cont && mm->src[1] != cont && cont->src[0]->type == GGML_TYPE_F32 &&
++                ggml_are_same_shape(cont->src[0], cont) && ggml_vk_use_mul_mat_smallk(cont->src[0], mm->src[1], mm)) {
++                cont_smallk.emplace_back(cont, mm);
++            }
++        }
++        for (auto [cont, mm] : cont_smallk) {
++            int ci = -1, mi = -1;
++            for (int i = 0; i < graph->n_nodes && mi < 0; ++i) {
++                if (graph->nodes[i] == cont) {
++                    ci = i;
++                } else if (graph->nodes[i] == mm) {
++                    mi = i;
++                }
++            }
++            if (ci >= 0 && mi > ci + 1) {
++                std::rotate(graph->nodes + ci, graph->nodes + ci + 1, graph->nodes + mi);
++            }
++        }
++    }
++
+     auto const &is_empty = [](const ggml_tensor * node) -> bool {
+         return node->op == GGML_OP_NONE || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_TRANSPOSE || node->op == GGML_OP_VIEW || node->op == GGML_OP_PERMUTE;
+     };
+@@ -16837,6 +16912,17 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+         }
+     }
+ 
++    // the CONT and smallk MUL_MAT pairs moved together above
++    for (int i = 0; i + 1 < graph->n_nodes; ++i) {
++        const ggml_tensor * cont = graph->nodes[i];
++        if (cont->op != GGML_OP_CONT || shortconv_root[i] >= 0 || shortconv_root[i + 1] >= 0 ||
++            std::find(cont_smallk.begin(), cont_smallk.end(), std::make_pair(cont, (const ggml_tensor *) graph->nodes[i + 1])) == cont_smallk.end()) {
++            continue;
++        }
++        shortconv_groups[i] = { i, i + 1 };
++        shortconv_root[i] = shortconv_root[i + 1] = i;
++    }
++
+     int first_unused = 0;
+ 
+     // scheduled or zero-compute nodes in [lo, hi)
+-- 
+2.56.1
+

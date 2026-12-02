@@ -1,0 +1,181 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Rub=C3=A9n=20Fern=C3=A1ndez?= <129730697+enruben@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 16:08:57 +0100
+Subject: [PATCH 08/25] vulkan: schedule inkling2 short convolutions as
+ contiguous blocks in graph_optimize
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp | 121 ++++++++++++++++++++++++---
+ 1 file changed, 109 insertions(+), 12 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index fb4ddb7..66ba21e 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -15378,6 +15378,9 @@ bool ggml_vk_can_fuse_rms_norm_set_rows(ggml_backend_vk_context * ctx, const str
+ bool ggml_vk_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b, bool elementwise);
+ 
+ bool ggml_vk_can_fuse_shortconv(const struct ggml_cgraph * cgraph, int node_idx) {
++    if (cgraph->nodes[node_idx]->op != GGML_OP_CONCAT) {
++        return false;
++    }
+     const int o = ggml_vk_shortconv_cell_offset(cgraph, node_idx);
+     // the copy into the state cell (and the cell view) are outputs: they write the recurrent state
+     if (o == 0 && !ggml_can_fuse_subgraph(cgraph, node_idx, shortconv_pattern, { node_idx + 2, node_idx + 6 })) {
+@@ -16279,6 +16282,54 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+     std::vector<bool> used(graph->n_nodes, false);
+     std::set<ggml_tensor *> used_node_set;
+ 
++    // inkling2 short convolutions: CONCAT -> VIEW -> CPY (state store) and CONCAT -> SSM_CONV -> RESHAPE -> ADD -> SCALE.
++    // Independent nodes would be interleaved into them, so find them by their edges and schedule each one contiguously.
++    std::map<const ggml_tensor *, int> node_index;
++    std::map<const ggml_tensor *, std::vector<int>> consumers;
++    for (int i = 0; i < graph->n_nodes; ++i) {
++        node_index[graph->nodes[i]] = i;
++        for (uint32_t s = 0; s < GGML_MAX_SRC; ++s) {
++            if (graph->nodes[i]->src[s]) {
++                consumers[graph->nodes[i]->src[s]].push_back(i);
++            }
++        }
++    }
++    auto const &sole_consumer = [&](const ggml_tensor * t, ggml_op op) -> int {
++        auto it = consumers.find(t);
++        if (it == consumers.end() || it->second.size() != 1 || graph->nodes[it->second[0]]->op != op) {
++            return -1;
++        }
++        return it->second[0];
++    };
++    std::map<int, std::array<int, 7>> shortconv_groups; // CONCAT, VIEW, CPY, SSM_CONV, RESHAPE, ADD, SCALE
++    std::vector<int> shortconv_root(graph->n_nodes, -1);
++    for (int i = 0; i < graph->n_nodes; ++i) {
++        const ggml_tensor * concat = graph->nodes[i];
++        auto it = consumers.find(concat);
++        if (concat->op != GGML_OP_CONCAT || it == consumers.end() || it->second.size() != 2) {
++            continue;
++        }
++        int view = -1, conv = -1;
++        for (int c : it->second) {
++            if (graph->nodes[c]->op == GGML_OP_VIEW)     view = c;
++            if (graph->nodes[c]->op == GGML_OP_SSM_CONV) conv = c;
++        }
++        if (view < 0 || conv < 0) {
++            continue;
++        }
++        const int cpy  = sole_consumer(graph->nodes[view], GGML_OP_CPY);
++        const int rshp = sole_consumer(graph->nodes[conv], GGML_OP_RESHAPE);
++        const int add  = rshp < 0 ? -1 : sole_consumer(graph->nodes[rshp], GGML_OP_ADD);
++        const int scl  = add  < 0 ? -1 : sole_consumer(graph->nodes[add],  GGML_OP_SCALE);
++        if (cpy < 0 || scl < 0 || graph->nodes[cpy]->src[0] != graph->nodes[view] || graph->nodes[add]->src[1] != graph->nodes[rshp]) {
++            continue;
++        }
++        shortconv_groups[i] = { i, view, cpy, conv, rshp, add, scl };
++        for (int m : shortconv_groups[i]) {
++            shortconv_root[m] = i;
++        }
++    }
++
+     int first_unused = 0;
+ 
+     // scheduled or zero-compute nodes in [lo, hi)
+@@ -16290,6 +16341,62 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+         }
+         return true;
+     };
++    // schedule a short convolution as one block: its unscheduled view inputs first, then its 7 nodes
++    auto const &emit_shortconv = [&](int root) -> bool {
++        auto g = shortconv_groups.find(root);
++        if (g == shortconv_groups.end()) {
++            return false;
++        }
++        std::vector<int> views;
++        std::function<bool(const ggml_tensor *)> collect = [&](const ggml_tensor * t) -> bool {
++            for (uint32_t s = 0; s < GGML_MAX_SRC; ++s) {
++                auto it = t->src[s] ? node_index.find(t->src[s]) : node_index.end();
++                if (it == node_index.end() || used[it->second] || shortconv_root[it->second] == root ||
++                    std::find(views.begin(), views.end(), it->second) != views.end()) {
++                    continue;
++                }
++                // a real input that has not run yet: leave the block to the normal scheduling
++                if (!is_empty(graph->nodes[it->second]) || !collect(graph->nodes[it->second])) {
++                    return false;
++                }
++                views.push_back(it->second);
++            }
++            return true;
++        };
++        for (int m : g->second) {
++            if (used[m] || !collect(graph->nodes[m])) {
++                return false;
++            }
++        }
++        std::set<const ggml_tensor *> in_block;
++        for (int m : g->second) {
++            in_block.insert(graph->nodes[m]);
++        }
++        for (int m : g->second) {
++            for (uint32_t s = 0; s < GGML_MAX_SRC; ++s) {
++                ggml_tensor * src = graph->nodes[m]->src[s];
++                if (src && !in_block.count(src)) {
++                    // keep the inputs of the fused node alive until its output is written
++                    params->add_alloc_dep(params->user_data, src, graph->nodes[g->second[6]]);
++                }
++            }
++        }
++        for (int v : views) {
++            new_order.push_back(graph->nodes[v]);
++            used_node_set.insert(graph->nodes[v]);
++            used[v] = true;
++        }
++        for (int m : g->second) {
++            new_order.push_back(graph->nodes[m]);
++            used_node_set.insert(graph->nodes[m]);
++            used[m] = true;
++        }
++        while (first_unused < graph->n_nodes && used[first_unused]) {
++            first_unused++;
++        }
++        return true;
++    };
++
+     while (first_unused < graph->n_nodes) {
+         std::vector<int> current_set;
+ 
+@@ -16400,9 +16507,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+             keep_pattern(clip_rows_scaled_pattern);
+             continue;
+         }
+-        if (match_pattern(shortconv_graph_pattern, first_unused)) {
+-            add_pattern_alloc_deps(shortconv_graph_pattern, first_unused + (int) shortconv_graph_pattern.size() - 1);
+-            keep_pattern(shortconv_graph_pattern);
++        if (emit_shortconv(first_unused)) {
+             continue;
+         }
+         if (match_pattern(control_tail_pattern, first_unused)) {
+@@ -16452,14 +16557,6 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+                 }
+                 return false;
+             };
+-            auto const &in_shortconv_pattern = [&](int n) -> bool {
+-                for (int o = 0; o < (int) shortconv_graph_pattern.size(); ++o) {
+-                    if (n - o >= 0 && match_pattern(shortconv_graph_pattern, n - o)) {
+-                        return true;
+-                    }
+-                }
+-                return false;
+-            };
+             if (match_pattern(topk_moe_early_softmax_norm, j) ||
+                 match_pattern(topk_moe_sigmoid_norm_bias, j) ||
+                 match_pattern(topk_moe_sqrt_softplus_norm_bias, j) ||
+@@ -16476,7 +16573,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+                 match_pattern(clip_rows_scaled_pattern, j) ||
+                 match_pattern(clip_rows_pattern, j) ||
+                 in_control_tail_pattern(j) ||
+-                in_shortconv_pattern(j)) {
++                shortconv_root[j] >= 0) {
+                 continue;
+             }
+             bool ok = true;
+-- 
+2.56.1
+

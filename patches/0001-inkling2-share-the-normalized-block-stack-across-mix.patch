@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Rub=C3=A9n=20Fern=C3=A1ndez?= <129730697+enruben@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 14:46:40 +0100
+Subject: [PATCH 01/25] inkling2: share the normalized block stack across
+ mixes, skip the query repeat at one token
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/models/inkling2.cpp | 28 +++++++++++++++++++++++-----
+ src/models/models.h     |  3 +++
+ 2 files changed, 26 insertions(+), 5 deletions(-)
+
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index 45477a6..a3325d2 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -1,4 +1,6 @@
+ #include "models.h"
++
++#include <map>
+ #include "../llama-memory-hybrid-iswa.h"
+ 
+ void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
+@@ -177,13 +179,15 @@ ggml_tensor * llama_model_inkling2::graph::clip(ggml_tensor * cur, ggml_tensor *
+ 
+ // attention over the depth: mix the earlier block outputs and cur with learned queries
+ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query) {
+-    ggml_tensor * states = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
+-    for (ggml_tensor * block : blocks) {
+-        states = ggml_concat(ctx0, ggml_reshape_3d(ctx0, block, n_embd, 1, n_tokens), states, 1);
++    // rms_norm is per row, so normalizing the shared block stack once equals normalizing every concatenation
++    ggml_tensor * states = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens), 1e-6f);
++    if (ggml_tensor * below = stack(blocks)) {
++        states = ggml_concat(ctx0, below, states, 1);
+     }
+-    states = ggml_rms_norm(ctx0, states, 1e-6f);
+ 
+-    ggml_tensor * queries = ggml_repeat(ctx0, query, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, query->ne[1], n_tokens));
++    // with one token the query already has the batch shape of the states
++    ggml_tensor * queries = n_tokens == 1 ? query :
++        ggml_repeat(ctx0, query, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, query->ne[1], n_tokens));
+ 
+     ggml_tensor * scores = ggml_mul_mat(ctx0, states, queries);
+     scores = ggml_soft_max_ext(ctx0, scores, nullptr, 1.0f/sqrtf(n_embd), 0.0f);
+@@ -191,6 +195,20 @@ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *>
+     return ggml_mul_mat(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, states)), scores);
+ }
+ 
++ggml_tensor * llama_model_inkling2::graph::stack(const std::vector<ggml_tensor *> & blocks) {
++    if (blocks.empty()) {
++        return nullptr;
++    }
++    if (auto it = stacks.find(blocks); it != stacks.end()) {
++        return it->second;
++    }
++    ggml_tensor * top = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, blocks.back(), n_embd, 1, n_tokens), 1e-6f);
++    ggml_tensor * below = stack(std::vector<ggml_tensor *>(blocks.begin(), blocks.end() - 1));
++    ggml_tensor * res = below ? ggml_concat(ctx0, top, below, 1) : top;
++    stacks.emplace(blocks, res);
++    return res;
++}
++
+ // causal short convolution with a residual; dynamic adds input-dependent taps per head
+ // the last n_conv - 1 inputs of each sequence live in the recurrent state at channel offset `offset`
+ ggml_tensor * llama_model_inkling2::graph::convolve(
+diff --git a/src/models/models.h b/src/models/models.h
+index b12642f..b1c8147 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -2520,6 +2520,9 @@ struct llama_model_inkling2 : public llama_model_base {
+     struct graph : public llm_graph_context {
+         graph(const llm_graph_params & params);
+         ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query);
++        // the rms-normalized blocks in reverse order, [n_embd, blocks.size(), n_tokens], built once per block list
++        ggml_tensor * stack(const std::vector<ggml_tensor *> & blocks);
++        std::map<std::vector<ggml_tensor *>, ggml_tensor *> stacks;
+         ggml_tensor * clip(ggml_tensor * cur, ggml_tensor * scale, float threshold);
+         ggml_tensor * convolve(
+                 ggml_tensor * cur,
+-- 
+2.56.1
+

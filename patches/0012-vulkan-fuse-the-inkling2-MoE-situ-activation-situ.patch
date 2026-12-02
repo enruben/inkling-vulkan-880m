@@ -1,0 +1,349 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Rub=C3=A9n=20Fern=C3=A1ndez?= <129730697+enruben@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 05:45:53 +0100
+Subject: [PATCH 12/25] vulkan: fuse the inkling2 MoE situ activation (situ)
+
+SCALE, TANH, SCALE, SIGMOID, MUL, SCALE, TANH, SCALE, MUL become one elementwise
+kernel. graph_optimize keeps the nine nodes together; the kernel repeats the
+unary.comp expressions with an optimization fence after each stored step, so
+the output is bit for bit the unfused one.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../ggml-vulkan/ggml-vulkan-push-constants.h  |   9 ++
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |  18 +++
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 125 ++++++++++++++++++
+ ggml/src/ggml-vulkan/vulkan-shaders/situ.comp |  60 +++++++++
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |   1 +
+ 5 files changed, 213 insertions(+)
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/situ.comp
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index 12d0395..d4ab5ab 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -738,6 +738,15 @@ struct vk_op_rel_bias_mask_push_constants {
+     uint32_t zero;
+ };
+ 
++struct vk_op_situ_push_constants {
++    uint32_t ne0; uint32_t ne1; uint32_t ne;
++    uint32_t g_nb1; uint32_t g_nb2;
++    uint32_t u_nb1; uint32_t u_nb2;
++    float g_in; float g_out;
++    float u_in; float u_out;
++    uint32_t zero;
++};
++
+ struct vk_op_control_tail_push_constants {
+     uint32_t ne;
+ };
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 780280c..802dddf 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -626,6 +626,22 @@ static constexpr std::initializer_list<std::array<int, 3>> rel_bias_mask_edges {
+     { 6, 0, 5 }, // cpy->src[0]     == add
+ };
+ 
++// inkling2 MoE activation (LLM_FFN_SITU): (b*tanh(gate/b) * sigmoid(gate)) * (lb*tanh(up/lb)).
++// graph_optimize emits the nine nodes in this order.
++static constexpr std::initializer_list<ggml_op> situ_pattern { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL,
++                                                               GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_MUL };
++
++static constexpr std::initializer_list<std::array<int, 3>> situ_edges {
++    { 1, 0, 0 }, // tanh(gate/b)
++    { 2, 0, 1 }, // b*tanh(gate/b)
++    { 4, 0, 2 }, // act = b*tanh(gate/b) * sigmoid(gate)
++    { 4, 1, 3 },
++    { 6, 0, 5 }, // tanh(up/lb)
++    { 7, 0, 6 }, // lb*tanh(up/lb)
++    { 8, 0, 4 }, // out = act * lb*tanh(up/lb)
++    { 8, 1, 7 },
++};
++
+ static constexpr std::initializer_list<std::array<int, 3>> control_tail_edges {
+     { 1, 0, 0 }, // mul->src[0] == tanh (forget)
+     { 2, 1, 1 }, // sub->src[1] == mul
+@@ -1041,6 +1057,7 @@ struct vk_device_struct {
+     vk_pipeline pipeline_sum_rows_f32;
+     vk_pipeline pipeline_clip_rows_f32;
+     vk_pipeline pipeline_control_tail_f32;
++    vk_pipeline pipeline_situ_f32;
+     vk_pipeline pipeline_rel_bias_mask;
+     vk_pipeline pipeline_mul_mat_smallk_f32;
+     vk_pipeline pipeline_shortconv_f32;
+@@ -1437,6 +1454,7 @@ struct ggml_backend_vk_context {
+     bool fused_hc_post_gate {};
+     bool fused_clip_rows {};
+     bool fused_control_tail {};
++    bool fused_situ {};
+     bool fused_rel_bias_mask {};
+     bool fused_shortconv {};
+     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 24e6eb5..b763088 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4025,6 +4025,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     ggml_vk_create_pipeline(device, device->pipeline_sum_rows_f32, "sum_rows_f32", sum_rows_f32_len, sum_rows_f32_data, "main", 2, sizeof(vk_op_sum_rows_push_constants), {1, 1, 1}, { device->subgroup_size }, 1, true);
+     ggml_vk_create_pipeline(device, device->pipeline_shortconv_f32, "shortconv_f32", shortconv_f32_len, shortconv_f32_data, "main", 6, sizeof(vk_op_shortconv_push_constants), {256, 1, 1}, {}, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_control_tail_f32, "control_tail_f32", control_tail_f32_len, control_tail_f32_data, "main", 5, sizeof(vk_op_control_tail_push_constants), {256, 1, 1}, {}, 1);
++    ggml_vk_create_pipeline(device, device->pipeline_situ_f32, "situ_f32", situ_f32_len, situ_f32_data, "main", 3, sizeof(vk_op_situ_push_constants), {256, 1, 1}, {}, 1);
+     if (device->fp16) {
+         ggml_vk_create_pipeline(device, device->pipeline_rel_bias_mask, "rel_bias_mask_f16", rel_bias_mask_f16_len, rel_bias_mask_f16_data, "main", 4, sizeof(vk_op_rel_bias_mask_push_constants), {256, 1, 1}, {}, 1);
+     }
+@@ -13132,6 +13133,35 @@ void ggml_vk_rel_bias_mask_dispatch_fused(ggml_backend_vk_context * ctx, vk_cont
+         pc, { pc.n_kv, pc.n_tokens, 1 });
+ }
+ 
++void ggml_vk_situ_dispatch_fused(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cgraph * cgraph, int node_idx) {
++    const ggml_tensor * scale_g  = cgraph->nodes[node_idx];
++    const ggml_tensor * capped_g = cgraph->nodes[node_idx + 2];
++    const ggml_tensor * scale_u  = cgraph->nodes[node_idx + 5];
++    const ggml_tensor * capped_u = cgraph->nodes[node_idx + 7];
++    ggml_tensor *       dst      = cgraph->nodes[node_idx + 8];
++    const ggml_tensor * gate     = scale_g->src[0];
++    const ggml_tensor * up       = scale_u->src[0];
++
++    vk_pipeline pipeline = ctx->device->pipeline_situ_f32;
++    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++
++    vk_op_situ_push_constants pc{};
++    pc.ne0   = (uint32_t) dst->ne[0];
++    pc.ne1   = (uint32_t) dst->ne[1];
++    pc.ne    = (uint32_t) ggml_nelements(dst);
++    pc.g_nb1 = (uint32_t) (gate->nb[1] / sizeof(float));
++    pc.g_nb2 = (uint32_t) (gate->nb[2] / sizeof(float));
++    pc.u_nb1 = (uint32_t) (up->nb[1] / sizeof(float));
++    pc.u_nb2 = (uint32_t) (up->nb[2] / sizeof(float));
++    pc.g_in  = ggml_get_op_params_f32(scale_g, 0);
++    pc.g_out = ggml_get_op_params_f32(capped_g, 0);
++    pc.u_in  = ggml_get_op_params_f32(scale_u, 0);
++    pc.u_out = ggml_get_op_params_f32(capped_u, 0);
++    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
++        { ggml_vk_tensor_subbuffer(ctx, gate), ggml_vk_tensor_subbuffer(ctx, up), ggml_vk_tensor_subbuffer(ctx, dst) },
++        pc, { pc.ne, 1, 1 });
++}
++
+ void ggml_vk_control_tail_dispatch_fused(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cgraph * cgraph, int node_idx) {
+     const ggml_tensor * tanh_f = cgraph->nodes[node_idx];
+     const ggml_tensor * mul_f  = cgraph->nodes[node_idx + 1];
+@@ -13756,6 +13786,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+ 
+         break;
+     case GGML_OP_SCALE:
++        if (ctx->fused_situ) {
++            ggml_vk_situ_dispatch_fused(ctx, compute_ctx, cgraph, node_idx);
++            break;
++        }
+         if (ctx->fused_hc_post_gate) {
+             ggml_tensor * hc_post = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
+             ggml_vk_dsv4_hc_post(ctx, compute_ctx, hc_post->src[0], hc_post->src[1], hc_post->src[2], hc_post->src[3], hc_post, node);
+@@ -15554,6 +15588,53 @@ bool ggml_vk_can_fuse_rel_bias_mask(const ggml_backend_vk_context * ctx, const s
+     return true;
+ }
+ 
++bool ggml_vk_can_fuse_situ(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
++    if (!ctx->device->pipeline_situ_f32 ||
++        !ggml_can_fuse_subgraph(cgraph, node_idx, situ_pattern, { node_idx + 8 }) ||
++        !ggml_check_edges(cgraph, node_idx, situ_edges)) {
++        return false;
++    }
++    const ggml_tensor * scale_g = cgraph->nodes[node_idx];
++    const ggml_tensor * tanh_g  = cgraph->nodes[node_idx + 1];
++    const ggml_tensor * sig_g   = cgraph->nodes[node_idx + 3];
++    const ggml_tensor * scale_u = cgraph->nodes[node_idx + 5];
++    const ggml_tensor * tanh_u  = cgraph->nodes[node_idx + 6];
++    const ggml_tensor * dst     = cgraph->nodes[node_idx + 8];
++    const ggml_tensor * gate    = scale_g->src[0];
++    const ggml_tensor * up      = scale_u->src[0];
++    if (ggml_get_unary_op(tanh_g) != GGML_UNARY_OP_TANH || ggml_get_unary_op(tanh_u) != GGML_UNARY_OP_TANH ||
++        ggml_get_unary_op(sig_g) != GGML_UNARY_OP_SIGMOID || sig_g->src[0] != gate) {
++        return false;
++    }
++    // SCALE computes x*s + bias; with bias 0 that is the single product the kernel computes
++    for (int k : { 0, 2, 5, 7 }) {
++        if (ggml_get_op_params_f32(cgraph->nodes[node_idx + k], 1) != 0.0f) {
++            return false;
++        }
++    }
++    // f32, the output shape everywhere (no broadcast), unit stride inside a row of gate and up, contiguous output
++    for (int k = 0; k < 9; ++k) {
++        const ggml_tensor * t = cgraph->nodes[node_idx + k];
++        if (t->type != GGML_TYPE_F32 || !ggml_are_same_shape(t, dst)) {
++            return false;
++        }
++    }
++    for (const ggml_tensor * t : { gate, up }) {
++        if (t->type != GGML_TYPE_F32 || !ggml_are_same_shape(t, dst) || t->nb[0] != sizeof(float) ||
++            t->nb[1] % sizeof(float) != 0 || t->nb[2] % sizeof(float) != 0 || t->ne[3] != 1) {
++            return false;
++        }
++    }
++    if (!ggml_is_contiguous(dst) || dst->ne[3] != 1 || (uint64_t) ggml_nelements(dst) > UINT32_MAX) {
++        return false;
++    }
++    // a thread reads gate and up at other positions than the one it writes
++    if (ggml_vk_tensors_overlap(dst, gate, false) || ggml_vk_tensors_overlap(dst, up, false)) {
++        return false;
++    }
++    return true;
++}
++
+ bool ggml_vk_can_fuse_control_tail(const struct ggml_cgraph * cgraph, int node_idx) {
+     if (!ggml_can_fuse_subgraph(cgraph, node_idx, control_tail_pattern, { node_idx + 5 }) ||
+         !ggml_check_edges(cgraph, node_idx, control_tail_edges)) {
+@@ -15979,6 +16060,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         ctx->fused_hc_post_gate = false;
+         ctx->fused_clip_rows = false;
+         ctx->fused_control_tail = false;
++        ctx->fused_situ = false;
+         ctx->fused_rel_bias_mask = false;
+         ctx->fused_shortconv = false;
+         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
+@@ -16006,6 +16088,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 fusion_string = "REL_BIAS_MASK";
+                 // a gather: the output must not alias any input
+                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
++            } else if (ggml_vk_can_fuse_situ(ctx, cgraph, i)) {
++                ctx->num_additional_fused_ops = situ_pattern.size() - 1;
++                ctx->fused_situ = true;
++                fusion_string = "SITU";
++                // a thread reads gate and up at other offsets than the one it writes
++                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+             } else if (ggml_vk_can_fuse_control_tail(cgraph, i)) {
+                 ctx->num_additional_fused_ops = control_tail_pattern.size() - 1;
+                 ctx->fused_control_tail = true;
+@@ -16249,6 +16337,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 ctx->fused_hc_post_gate = false;
+                 ctx->fused_clip_rows = false;
+                 ctx->fused_control_tail = false;
++                ctx->fused_situ = false;
+                 ctx->fused_rel_bias_mask = false;
+                 ctx->fused_shortconv = false;
+                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
+@@ -16483,6 +16572,42 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+         }
+     }
+ 
++    // inkling2 MoE activation: SCALE -> TANH -> SCALE, times SIGMOID of the same gate, times SCALE(TANH(SCALE(up))),
++    // see situ_pattern. The concurrency reordering below would interleave the two branches.
++    for (int i = 0; i < graph->n_nodes; ++i) {
++        const ggml_tensor * out = graph->nodes[i];
++        if (out->op != GGML_OP_MUL || shortconv_root[i] >= 0) {
++            continue;
++        }
++        auto index_of = [&](const ggml_tensor * t, ggml_op op) -> int {
++            auto it = t ? node_index.find(t) : node_index.end();
++            if (it == node_index.end() || graph->nodes[it->second]->op != op || shortconv_root[it->second] >= 0) {
++                return -1;
++            }
++            auto uses = consumers.find(t);
++            return uses != consumers.end() && uses->second.size() == 1 ? it->second : -1;
++        };
++        const int act  = index_of(out->src[0], GGML_OP_MUL);
++        const int up2  = index_of(out->src[1], GGML_OP_SCALE);
++        const int a    = act < 0 ? -1 : index_of(graph->nodes[act]->src[0], GGML_OP_SCALE);
++        const int sg   = act < 0 ? -1 : index_of(graph->nodes[act]->src[1], GGML_OP_UNARY);
++        const int t1   = a   < 0 ? -1 : index_of(graph->nodes[a]->src[0],   GGML_OP_UNARY);
++        const int s1   = t1  < 0 ? -1 : index_of(graph->nodes[t1]->src[0],  GGML_OP_SCALE);
++        const int t2   = up2 < 0 ? -1 : index_of(graph->nodes[up2]->src[0], GGML_OP_UNARY);
++        const int s2   = t2  < 0 ? -1 : index_of(graph->nodes[t2]->src[0],  GGML_OP_SCALE);
++        if (s1 < 0 || sg < 0 || s2 < 0 || graph->nodes[sg]->src[0] != graph->nodes[s1]->src[0] ||
++            ggml_get_unary_op(graph->nodes[t1]) != GGML_UNARY_OP_TANH || ggml_get_unary_op(graph->nodes[t2]) != GGML_UNARY_OP_TANH ||
++            ggml_get_unary_op(graph->nodes[sg]) != GGML_UNARY_OP_SIGMOID) {
++            continue;
++        }
++        const std::vector<int> group = { s1, t1, a, sg, act, s2, t2, up2, i };
++        const int root = *std::min_element(group.begin(), group.end());
++        shortconv_groups[root] = group;
++        for (int m : group) {
++            shortconv_root[m] = root;
++        }
++    }
++
+     int first_unused = 0;
+ 
+     // scheduled or zero-compute nodes in [lo, hi)
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/situ.comp b/ggml/src/ggml-vulkan/vulkan-shaders/situ.comp
+new file mode 100644
+index 0000000..d9883ff
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/situ.comp
+@@ -0,0 +1,60 @@
++#version 450
++
++// Fused inkling2 MoE activation (LLM_FFN_SITU):
++//   situ(gate, up) = (b*tanh(gate/b) * sigmoid(gate)) * (lb*tanh(up/lb))
++// built as SCALE, TANH, SCALE, SIGMOID, MUL, SCALE, TANH, SCALE, MUL. Every intermediate of the unfused graph is an
++// f32 tensor, and each one passes through an optimization fence here, so the compiler cannot contract or reassociate
++// across what were separate shaders. tanh and sigmoid are the expressions of unary.comp; SCALE is x*s with bias 0.
++layout (binding = 0) readonly  buffer G {float data_g[];};   // gate [ne0, ne1, ne2], rows g_nb1, g_nb2 apart
++layout (binding = 1) readonly  buffer U {float data_u[];};   // up   [ne0, ne1, ne2], rows u_nb1, u_nb2 apart
++layout (binding = 2) writeonly buffer D {float data_d[];};   // out  [ne0, ne1, ne2], contiguous
++
++layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
++
++layout (push_constant) uniform parameter {
++    uint ne0; uint ne1; uint ne;
++    uint g_nb1; uint g_nb2;
++    uint u_nb1; uint u_nb2;
++    float g_in;  float g_out;   // 1/b and b
++    float u_in;  float u_out;   // 1/lb and lb
++    uint zero;                  // always 0: an optimization fence the compiler cannot fold
++} p;
++
++float fence(float x) {
++    return uintBitsToFloat(floatBitsToUint(x) ^ p.zero);
++}
++
++// the same expressions as op_tanh and op_sigmoid in unary.comp
++float op_tanh(float x) {
++    return 1.0f - 2.0f / (exp(2.0f*x) + 1.0f);
++}
++
++float op_sigmoid(float x) {
++    return 1.0f / (1.0f + exp(-x));
++}
++
++void main() {
++    const uint i = gl_GlobalInvocationID.y * gl_NumWorkGroups.x * gl_WorkGroupSize.x + gl_GlobalInvocationID.x;
++    if (i >= p.ne) {
++        return;
++    }
++    const uint i0  = i % p.ne0;
++    const uint i12 = i / p.ne0;
++    const uint i1  = i12 % p.ne1;
++    const uint i2  = i12 / p.ne1;
++
++    const float g = data_g[i0 + i1*p.g_nb1 + i2*p.g_nb2];
++    const float u = data_u[i0 + i1*p.u_nb1 + i2*p.u_nb2];
++
++    const float g_scaled = fence(g * p.g_in);
++    const float g_tanh   = fence(op_tanh(g_scaled));
++    const float g_capped = fence(g_tanh * p.g_out);
++    const float g_sig    = fence(op_sigmoid(g));
++    const float act      = fence(g_capped * g_sig);
++
++    const float u_scaled = fence(u * p.u_in);
++    const float u_tanh   = fence(op_tanh(u_scaled));
++    const float u_capped = fence(u_tanh * p.u_out);
++
++    data_d[i] = act * u_capped;
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index 53bf3b9..396f0d4 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1110,6 +1110,7 @@ void process_shaders() {
+ 
+     string_to_spv("clip_rows_f32", "clip_rows.comp", {});
+     string_to_spv("control_tail_f32", "control_tail.comp", {});
++    string_to_spv("situ_f32", "situ.comp", {});
+     string_to_spv("rel_bias_mask_f16", "rel_bias_mask.comp", {});
+     string_to_spv("shortconv_f32", "shortconv.comp", {});
+     string_to_spv("mul_mat_smallk_f32", "mul_mat_smallk.comp", {});
+-- 
+2.56.1
+

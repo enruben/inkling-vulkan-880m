@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Rub=C3=A9n=20Fern=C3=A1ndez?= <129730697+enruben@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 09:56:40 +0100
+Subject: [PATCH 17/25] vulkan: smallk for up to four columns
+
+inkling2 mix() with four queries multiplies [K, 2304] by [K, 4] for every token.
+With a batch that goes through mul_mm, whose per-output fma chain over K
+matches smallk; with one token it goes through mul_mat_vec, which smallk
+already matches per column.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 4599375..37bf90c 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -8210,9 +8210,9 @@ void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_
+ static bool ggml_vk_use_mul_mat_smallk(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+     static const bool disabled = getenv("GGML_VK_DISABLE_SMALLK") != nullptr;
+     return !disabled && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+-           // exact against mul_mat_vec for one column and K 2..8 (see the two-wide dot() in the shader);
+-           // more columns go through mul_mm unless mul_mat_vec takes them
+-           src1->ne[1] == 1 && src0->ne[0] >= 2 && src0->ne[0] <= 8 &&
++           // exact against mul_mat_vec for K 2..8 (see the two-wide dot() in the shader); up to four columns
++           // (inkling2 mix() with four queries), whether mul_mat_vec or mul_mm takes them otherwise
++           src1->ne[1] <= 4 && src0->ne[0] >= 2 && src0->ne[0] <= 8 &&
+            ggml_is_contiguous(dst) &&
+            src1->ne[2] % src0->ne[2] == 0 && src1->ne[3] % src0->ne[3] == 0 &&
+            ggml_nelements(dst) >= 2048 &&
+-- 
+2.56.1
+

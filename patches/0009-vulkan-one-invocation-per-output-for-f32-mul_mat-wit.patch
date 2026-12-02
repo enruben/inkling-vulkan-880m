@@ -1,0 +1,196 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Rub=C3=A9n=20Fern=C3=A1ndez?= <129730697+enruben@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 21:45:02 +0100
+Subject: [PATCH 09/25] vulkan: one invocation per output for f32 mul_mat with
+ K <= 8 (inkling2 mix), same sum as mul_mat_vec
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../ggml-vulkan/ggml-vulkan-push-constants.h  |  9 +++
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |  1 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 33 +++++++++-
+ .../vulkan-shaders/mul_mat_smallk.comp        | 62 +++++++++++++++++++
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |  1 +
+ 5 files changed, 105 insertions(+), 1 deletion(-)
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_smallk.comp
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index 59d7778..ab38cb9 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -721,6 +721,15 @@ struct vk_op_shortconv_push_constants {
+     uint32_t zero;
+ };
+ 
++struct vk_op_mul_mat_smallk_push_constants {
++    uint32_t k; uint32_t m; uint32_t n;
++    uint32_t ne12; uint32_t ne13;
++    uint32_t r2; uint32_t r3;
++    uint32_t a_nb0; uint32_t a_nb1; uint32_t a_nb2; uint32_t a_nb3;
++    uint32_t b_nb0; uint32_t b_nb1; uint32_t b_nb2; uint32_t b_nb3;
++    uint32_t d_nb1; uint32_t d_nb2; uint32_t d_nb3;
++};
++
+ struct vk_op_control_tail_push_constants {
+     uint32_t ne;
+ };
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 6c92474..441cf5c 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1027,6 +1027,7 @@ struct vk_device_struct {
+     vk_pipeline pipeline_sum_rows_f32;
+     vk_pipeline pipeline_clip_rows_f32;
+     vk_pipeline pipeline_control_tail_f32;
++    vk_pipeline pipeline_mul_mat_smallk_f32;
+     vk_pipeline pipeline_shortconv_f32;
+     vk_pipeline pipeline_cross_entropy_loss_f32, pipeline_cross_entropy_loss_f32_wg512;
+     vk_pipeline pipeline_cross_entropy_loss_back_f32, pipeline_cross_entropy_loss_back_f32_wg512;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 66ba21e..06788b5 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4025,6 +4025,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     ggml_vk_create_pipeline(device, device->pipeline_sum_rows_f32, "sum_rows_f32", sum_rows_f32_len, sum_rows_f32_data, "main", 2, sizeof(vk_op_sum_rows_push_constants), {1, 1, 1}, { device->subgroup_size }, 1, true);
+     ggml_vk_create_pipeline(device, device->pipeline_shortconv_f32, "shortconv_f32", shortconv_f32_len, shortconv_f32_data, "main", 6, sizeof(vk_op_shortconv_push_constants), {256, 1, 1}, {}, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_control_tail_f32, "control_tail_f32", control_tail_f32_len, control_tail_f32_data, "main", 5, sizeof(vk_op_control_tail_push_constants), {256, 1, 1}, {}, 1);
++    ggml_vk_create_pipeline(device, device->pipeline_mul_mat_smallk_f32, "mul_mat_smallk_f32", mul_mat_smallk_f32_len, mul_mat_smallk_f32_data, "main", 3, sizeof(vk_op_mul_mat_smallk_push_constants), {64, 1, 1}, {}, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_clip_rows_f32, "clip_rows_f32", clip_rows_f32_len, clip_rows_f32_data, "main", 3, sizeof(vk_op_clip_rows_push_constants), {1, 1, 1}, { device->subgroup_size }, 1, true);
+     ggml_vk_create_pipeline(device, device->pipeline_cross_entropy_loss_f32, "cross_entropy_loss_f32", cross_entropy_loss_f32_len, cross_entropy_loss_f32_data, "main", 3, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_cross_entropy_loss_f32_wg512, "cross_entropy_loss_f32_wg512", cross_entropy_loss_f32_len, cross_entropy_loss_f32_data, "main", 3, sizeof(vk_op_push_constants), {1, 1, 1}, { 512 }, 1);
+@@ -8199,6 +8200,32 @@ void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_
+         { (uint32_t)dst->ne[1], (uint32_t)dst->ne[2], (uint32_t)dst->ne[3] });
+ }
+ 
++// f32 x f32 with K <= 8: one invocation per output (see mul_mat_smallk.comp)
++static bool ggml_vk_use_mul_mat_smallk(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
++    static const bool disabled = getenv("GGML_VK_DISABLE_SMALLK") != nullptr;
++    return !disabled && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
++           src0->ne[0] <= 8 && ggml_is_contiguous(dst) &&
++           src1->ne[2] % src0->ne[2] == 0 && src1->ne[3] % src0->ne[3] == 0 &&
++           ggml_nelements(dst) >= 2048 &&
++           src1->ne[2] * src1->ne[3] <= 65535 && src1->ne[1] <= 65535;
++}
++
++static void ggml_vk_mul_mat_smallk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++    vk_pipeline pipeline = ctx->device->pipeline_mul_mat_smallk_f32;
++    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++    const uint32_t f = sizeof(float);
++    vk_op_mul_mat_smallk_push_constants pc{};
++    pc.k = (uint32_t) src0->ne[0]; pc.m = (uint32_t) src0->ne[1]; pc.n = (uint32_t) src1->ne[1];
++    pc.ne12 = (uint32_t) src1->ne[2]; pc.ne13 = (uint32_t) src1->ne[3];
++    pc.r2 = (uint32_t) (src1->ne[2] / src0->ne[2]); pc.r3 = (uint32_t) (src1->ne[3] / src0->ne[3]);
++    pc.a_nb0 = src0->nb[0] / f; pc.a_nb1 = src0->nb[1] / f; pc.a_nb2 = src0->nb[2] / f; pc.a_nb3 = src0->nb[3] / f;
++    pc.b_nb0 = src1->nb[0] / f; pc.b_nb1 = src1->nb[1] / f; pc.b_nb2 = src1->nb[2] / f; pc.b_nb3 = src1->nb[3] / f;
++    pc.d_nb1 = dst->nb[1] / f; pc.d_nb2 = dst->nb[2] / f; pc.d_nb3 = dst->nb[3] / f;
++    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
++        { ggml_vk_tensor_subbuffer(ctx, src0), ggml_vk_tensor_subbuffer(ctx, src1), ggml_vk_tensor_subbuffer(ctx, dst) },
++        pc, { pc.m, pc.n, pc.ne12 * pc.ne13 });
++}
++
+ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
+     ggml_tensor * dst = cgraph->nodes[node_idx];
+     ggml_tensor * src0 = dst->src[0];
+@@ -8232,6 +8259,8 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
+ 
+             m_offset += cur_M_size;
+         }
++    } else if (ctx->num_additional_fused_ops == 0 && ggml_vk_use_mul_mat_smallk(src0, src1, dst)) {
++        ggml_vk_mul_mat_smallk(ctx, subctx, src0, src1, dst);
+     } else if (ggml_vk_can_use_fwht(ctx, src1, dst)) {
+         ggml_vk_fwht(ctx, subctx, src1, dst);
+     } else if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 && ggml_is_permuted(src0) && ggml_is_permuted(src1) && dst->ne[1] == 1 &&
+@@ -18230,7 +18259,9 @@ std::string vk_perf_logger::get_node_fusion_name(const ggml_tensor * node, const
+         const uint64_t k     = node->src[1]->ne[0];
+         const uint64_t batch = node->ne[2] * node->ne[3];
+         std::string    name  = ggml_op_name(node->op);
+-        if ((node->op == GGML_OP_MUL_MAT && n <= ggml_vk_mul_mat_vec_max_cols(device)) ||
++        if (node->op == GGML_OP_MUL_MAT && !fusion_name && ggml_vk_use_mul_mat_smallk(node->src[0], node->src[1], node)) {
++            name += "_SMALLK";
++        } else if ((node->op == GGML_OP_MUL_MAT && n <= ggml_vk_mul_mat_vec_max_cols(device)) ||
+             (node->op == GGML_OP_MUL_MAT_ID && node->src[2]->ne[1] == 1)) {
+             name += "_VEC";
+         }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_smallk.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_smallk.comp
+new file mode 100644
+index 0000000..b14e838
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_smallk.comp
+@@ -0,0 +1,62 @@
++#version 450
++
++// f32 MUL_MAT with a short inner dimension (K <= 8), one invocation per output element.
++// mul_mat_vec gives each output row a whole workgroup, so with K <= 8 almost every lane idles;
++// inkling2 mix() does this for every token of a batch (K = number of stacked blocks).
++// The sum matches mul_mat_vec (K_PER_ITER 4): lane 0 takes dot() of the first four products,
++// lane 1 the rest with the same vector width, and the reduction adds the two partials.
++layout (binding = 0) readonly  buffer A {float data_a[];};
++layout (binding = 1) readonly  buffer B {float data_b[];};
++layout (binding = 2) writeonly buffer D {float data_d[];};
++
++layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
++
++layout (push_constant) uniform parameter {
++    uint k;     uint m;     uint n;
++    uint ne12;  uint ne13;
++    uint r2;    uint r3;    // broadcast of src0 over dims 2 and 3
++    uint a_nb0; uint a_nb1; uint a_nb2; uint a_nb3;
++    uint b_nb0; uint b_nb1; uint b_nb2; uint b_nb3;
++    uint d_nb1; uint d_nb2; uint d_nb3;
++} p;
++
++uint a_base, b_base;
++
++float a_at(uint i) { return data_a[a_base + i * p.a_nb0]; }
++float b_at(uint i) { return data_b[b_base + i * p.b_nb0]; }
++
++// dot() over products [first, first + len), len 1..4, with the vector width mul_mat_vec uses for that length
++float partial(uint first, uint len) {
++    if (len >= 4) {
++        return dot(vec4(a_at(first), a_at(first + 1), a_at(first + 2), a_at(first + 3)),
++                   vec4(b_at(first), b_at(first + 1), b_at(first + 2), b_at(first + 3)));
++    }
++    if (len == 3) {
++        return dot(vec3(a_at(first), a_at(first + 1), a_at(first + 2)),
++                   vec3(b_at(first), b_at(first + 1), b_at(first + 2)));
++    }
++    if (len == 2) {
++        return dot(vec2(a_at(first), a_at(first + 1)), vec2(b_at(first), b_at(first + 1)));
++    }
++    return a_at(first) * b_at(first);
++}
++
++void main() {
++    const uint row = gl_GlobalInvocationID.x;
++    const uint col = gl_GlobalInvocationID.y;
++    const uint i23 = gl_GlobalInvocationID.z;
++    if (row >= p.m || col >= p.n || i23 >= p.ne12 * p.ne13) {
++        return;
++    }
++    const uint i12 = i23 % p.ne12;
++    const uint i13 = i23 / p.ne12;
++
++    a_base = row * p.a_nb1 + (i12 / p.r2) * p.a_nb2 + (i13 / p.r3) * p.a_nb3;
++    b_base = col * p.b_nb1 + i12 * p.b_nb2 + i13 * p.b_nb3;
++
++    float sum = partial(0, min(p.k, 4u));
++    if (p.k > 4) {
++        sum += partial(4, p.k - 4);
++    }
++    data_d[row + col * p.d_nb1 + i12 * p.d_nb2 + i13 * p.d_nb3] = sum;
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index cf578aa..699992b 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1111,6 +1111,7 @@ void process_shaders() {
+     string_to_spv("clip_rows_f32", "clip_rows.comp", {});
+     string_to_spv("control_tail_f32", "control_tail.comp", {});
+     string_to_spv("shortconv_f32", "shortconv.comp", {});
++    string_to_spv("mul_mat_smallk_f32", "mul_mat_smallk.comp", {});
+ 
+     string_to_spv("snake_f32",  "snake.comp", {{"DATA_A_F32", "1"},  {"A_TYPE", "float"},     {"D_TYPE", "float"}});
+     string_to_spv("snake_f16",  "snake.comp", {{"DATA_A_F16", "1"},  {"A_TYPE", "float16_t"}, {"D_TYPE", "float16_t"}});
+-- 
+2.56.1
+

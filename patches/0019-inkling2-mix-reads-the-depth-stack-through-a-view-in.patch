@@ -1,0 +1,148 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Rub=C3=A9n=20Fern=C3=A1ndez?= <129730697+enruben@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 13:59:56 +0100
+Subject: [PATCH 19/25] inkling2: mix() reads the depth stack through a view
+ instead of concatenating it
+
+The normalized blocks and the normalized state of each mix() call share a depth
+region [n_embd, slots, n_tokens]: the blocks are written once, newest lowest,
+and the state goes into the top slot. The CONCAT of the whole stack on every
+call becomes one copy of the state. Same values in the same order, so the
+results are bit-identical.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/models/inkling2.cpp | 71 ++++++++++++++++++++++++++++++++++-------
+ src/models/models.h     | 23 +++++++++++--
+ 2 files changed, 80 insertions(+), 14 deletions(-)
+
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index 12c5604..cf68a93 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -180,9 +180,17 @@ ggml_tensor * llama_model_inkling2::graph::clip(ggml_tensor * cur, ggml_tensor *
+ // attention over the depth: mix the earlier block outputs and cur with learned queries
+ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query) {
+     // rms_norm is per row, so normalizing the shared block stack once equals normalizing every concatenation
+-    ggml_tensor * states = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens), 1e-6f);
+-    if (ggml_tensor * below = stack(blocks)) {
+-        states = ggml_concat(ctx0, below, states, 1);
++    ggml_tensor * states;
++    if (blocks.empty()) {
++        states = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens), 1e-6f);
++    } else {
++        const auto [r, slot] = stack(blocks);
++        const int64_t top = n_depth_slots - 1;
++        if (regions[r].state != cur) {
++            depth_write(r, top, ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens), 1e-6f));
++            regions[r].state = cur;
++        }
++        states = depth_view(r, slot, top - slot + 1);
+     }
+ 
+     // with one token the query already has the batch shape of the states
+@@ -195,18 +203,59 @@ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *>
+     return ggml_mul_mat(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, states)), scores);
+ }
+ 
+-ggml_tensor * llama_model_inkling2::graph::stack(const std::vector<ggml_tensor *> & blocks) {
+-    if (blocks.empty()) {
+-        return nullptr;
++size_t llama_model_inkling2::graph::depth_region_new() {
++    if (n_depth_slots == 0) {
++        // one block chain never holds more blocks than there are layers per block, plus the state
++        n_depth_slots = hparams.n_layer()/std::max(hparams.attn_res_block_size, 1u) + 2;
+     }
++    depth_region r;
++    // an op output (not a bare leaf) so the scheduler places it on the backend of its readers
++    r.mem = ggml_fill_inplace(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, n_depth_slots, n_tokens), 0.0f);
++    regions.push_back(r);
++    return regions.size() - 1;
++}
++
++ggml_tensor * llama_model_inkling2::graph::depth_view(size_t r, int64_t slot, int64_t n) {
++    ggml_tensor * mem = regions[r].mem;
++    ggml_tensor * v = ggml_view_3d(ctx0, mem, n_embd, n, n_tokens, mem->nb[1], mem->nb[2], slot*mem->nb[1]);
++    // the view reads what the earlier writes put there: depend on the latest one
++    v->src[1] = regions[r].last;
++    return v;
++}
++
++void llama_model_inkling2::graph::depth_write(size_t r, int64_t slot, ggml_tensor * src) {
++    GGML_ASSERT(slot >= 0 && slot + src->ne[1] <= n_depth_slots);
++    regions[r].last = ggml_cpy(ctx0, src, depth_view(r, slot, src->ne[1]));
++}
++
++std::pair<size_t, int64_t> llama_model_inkling2::graph::stack(const std::vector<ggml_tensor *> & blocks) {
++    GGML_ASSERT(!blocks.empty());
+     if (auto it = stacks.find(blocks); it != stacks.end()) {
++        auto [r, slot] = it->second;
++        if (regions[r].head != blocks) {
++            // the region holds longer stacks too, and their mix() calls may still read its state slot: copy
++            const size_t r2 = depth_region_new();
++            depth_write(r2, slot, depth_view(r, slot, n_depth_slots - 1 - slot));
++            regions[r2].head = blocks;
++            it->second = { r2, slot };
++            return it->second;
++        }
+         return it->second;
+     }
+-    ggml_tensor * top = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, blocks.back(), n_embd, 1, n_tokens), 1e-6f);
+-    ggml_tensor * below = stack(std::vector<ggml_tensor *>(blocks.begin(), blocks.end() - 1));
+-    ggml_tensor * res = below ? ggml_concat(ctx0, top, below, 1) : top;
+-    stacks.emplace(blocks, res);
+-    return res;
++    const std::vector<ggml_tensor *> below(blocks.begin(), blocks.end() - 1);
++    size_t r;
++    int64_t slot;
++    if (below.empty()) {
++        r    = depth_region_new();
++        slot = n_depth_slots - 2;
++    } else {
++        std::tie(r, slot) = stack(below);
++        slot -= 1;
++    }
++    depth_write(r, slot, ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, blocks.back(), n_embd, 1, n_tokens), 1e-6f));
++    regions[r].head = blocks;
++    stacks[blocks] = { r, slot };
++    return { r, slot };
+ }
+ 
+ // causal short convolution with a residual; dynamic adds input-dependent taps per head
+diff --git a/src/models/models.h b/src/models/models.h
+index b1c8147..d944b9d 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -2520,9 +2520,26 @@ struct llama_model_inkling2 : public llama_model_base {
+     struct graph : public llm_graph_context {
+         graph(const llm_graph_params & params);
+         ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query);
+-        // the rms-normalized blocks in reverse order, [n_embd, blocks.size(), n_tokens], built once per block list
+-        ggml_tensor * stack(const std::vector<ggml_tensor *> & blocks);
+-        std::map<std::vector<ggml_tensor *>, ggml_tensor *> stacks;
++        // The rms-normalized blocks in reverse order, then the normalized state of one mix() call, live in a depth
++        // region [n_embd, n_depth_slots, n_tokens]: the state in the top slot, block k (1 = oldest) k slots below it.
++        // mix() reads them through a view, so the stack is never copied per call. Block slots are written once; the
++        // state slot is rewritten by the next mix() of the same block chain, whose input depends on the earlier one.
++        // A stack whose region has grown past it (the next loop pass starts from the prelude again) moves to a new
++        // region. Every view of a region depends on its latest write (src[1] of the view).
++        struct depth_region {
++            ggml_tensor * mem   = nullptr;
++            ggml_tensor * last  = nullptr;            // the latest write
++            ggml_tensor * state = nullptr;            // the input whose normalized state is in the top slot
++            std::vector<ggml_tensor *> head;          // the stack whose newest block is the lowest written slot
++        };
++        std::vector<depth_region> regions;
++        // block list -> region and the slot of its newest block
++        std::map<std::vector<ggml_tensor *>, std::pair<size_t, int64_t>> stacks;
++        int64_t n_depth_slots = 0;
++        std::pair<size_t, int64_t> stack(const std::vector<ggml_tensor *> & blocks);
++        size_t depth_region_new();
++        ggml_tensor * depth_view(size_t r, int64_t slot, int64_t n);
++        void depth_write(size_t r, int64_t slot, ggml_tensor * src);
+         ggml_tensor * clip(ggml_tensor * cur, ggml_tensor * scale, float threshold);
+         ggml_tensor * convolve(
+                 ggml_tensor * cur,
+-- 
+2.56.1
+

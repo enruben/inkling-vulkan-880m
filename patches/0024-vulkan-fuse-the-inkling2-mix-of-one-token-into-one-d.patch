@@ -1,0 +1,427 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Rub=C3=A9n=20Fern=C3=A1ndez?= <129730697+enruben@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 08:24:22 +0100
+Subject: [PATCH 24/25] vulkan: fuse the inkling2 mix() of one token into one
+ dispatch (mix)
+
+In decode every inkling2 mix() ran a MUL_MAT_VEC for the depth scores, a
+SOFT_MAX over the depth and the weighted sum (smallk, or a CONT and a
+MUL_MAT_VEC with more than one query): 3 or 4 dispatches for a few KB of
+work, about 120 times per token.
+
+The new mix.comp does all of it. Every workgroup computes all scores and
+probabilities, then each thread writes one channel of every query. The sums
+are those of the unfused shaders: the scores take the lanes, K_PER_ITER 4
+dot() chain and subgroupAdd of mul_mat_vec with full subgroups of the same
+size, the softmax adds the slots in the tree order of soft_max.comp, and the
+weighted sum is the code of mul_mat_smallk.comp. The results are
+bit-identical (optim/tools/mix_test against GGML_VK_DISABLE_MIX=1, depth
+2..8, 1..8 queries), and greedy output does not change.
+
+graph_optimize keeps the four nodes together as a group, because two mixes
+of the same stack were interleaved.
+
+Inkling 2 Mini on the Radeon 880M: about 277 fewer dispatches per token,
+decode 16.40/16.41 -> 16.70 tok/s (+1.8 %), decode at 16K 14.19/14.20 ->
+14.44 tok/s, decode at 24K 13.40/13.36 -> 13.61 tok/s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../ggml-vulkan/ggml-vulkan-push-constants.h  |   9 ++
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |  11 ++
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 105 +++++++++++++
+ ggml/src/ggml-vulkan/vulkan-shaders/mix.comp  | 148 ++++++++++++++++++
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |   1 +
+ 5 files changed, 274 insertions(+)
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/mix.comp
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index e130b8c..ccd9034 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -768,6 +768,15 @@ struct vk_op_situ_push_constants {
+     uint32_t zero;
+ };
+ 
++struct vk_op_mix_push_constants {
++    uint32_t k;
++    uint32_t n_depth;
++    uint32_t n_q;
++    uint32_t s_nb1; uint32_t q_nb1; uint32_t d_nb1;
++    float scale;
++    uint32_t zero;
++};
++
+ struct vk_op_control_tail_push_constants {
+     uint32_t ne;
+ };
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index c8bbff0..86520e9 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -663,6 +663,15 @@ static constexpr std::initializer_list<std::array<int, 3>> situ_edges {
+     { 8, 1, 7 },
+ };
+ 
++// inkling2 mix() for one token: MUL_MAT (scores), SOFT_MAX, CONT (transpose of the states), MUL_MAT (weighted sum)
++static constexpr std::initializer_list<ggml_op> mix_pattern { GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_CONT, GGML_OP_MUL_MAT };
++
++static constexpr std::initializer_list<std::array<int, 3>> mix_edges {
++    { 1, 0, 0 }, // soft_max->src[0] == scores
++    { 3, 0, 2 }, // mul_mat->src[0]  == cont
++    { 3, 1, 1 }, // mul_mat->src[1]  == soft_max
++};
++
+ static constexpr std::initializer_list<std::array<int, 3>> control_tail_edges {
+     { 1, 0, 0 }, // mul->src[0] == tanh (forget)
+     { 2, 1, 1 }, // sub->src[1] == mul
+@@ -1083,6 +1092,7 @@ struct vk_device_struct {
+     vk_pipeline pipeline_rel_bias_mask;
+     vk_pipeline pipeline_rel_bias_sink;
+     vk_pipeline pipeline_mul_mat_smallk_f32;
++    vk_pipeline pipeline_mix_f32;
+     vk_pipeline pipeline_shortconv_f32;
+     vk_pipeline pipeline_cross_entropy_loss_f32, pipeline_cross_entropy_loss_f32_wg512;
+     vk_pipeline pipeline_cross_entropy_loss_back_f32, pipeline_cross_entropy_loss_back_f32_wg512;
+@@ -1478,6 +1488,7 @@ struct ggml_backend_vk_context {
+     bool fused_clip_rows {};
+     bool fused_control_tail {};
+     bool fused_situ {};
++    bool fused_mix {};
+     bool fused_moe_wsum {};
+     bool fused_moe_wsum_s {};
+     bool fused_cont_smallk {};
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index e5e5d23..7db0d98 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4037,6 +4037,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         ggml_vk_create_pipeline(device, device->pipeline_rel_bias_sink, "rel_bias_sink_f16", rel_bias_sink_f16_len, rel_bias_sink_f16_data, "main", 5, sizeof(vk_op_rel_bias_mask_push_constants), {256, 1, 1}, {}, 1);
+     }
+     ggml_vk_create_pipeline(device, device->pipeline_mul_mat_smallk_f32, "mul_mat_smallk_f32", mul_mat_smallk_f32_len, mul_mat_smallk_f32_data, "main", 3, sizeof(vk_op_mul_mat_smallk_push_constants), {64, 1, 1}, {}, 1);
++    // the scores repeat the subgroupAdd of mul_mat_vec, which runs with full subgroups of device->subgroup_size
++    if (device->subgroup_arithmetic && device->subgroup_require_full_support && 512 % device->subgroup_size == 0 && device->subgroup_size >= 8) {
++        ggml_vk_create_pipeline(device, device->pipeline_mix_f32, "mix_f32", mix_f32_len, mix_f32_data, "main", 3, sizeof(vk_op_mix_push_constants), {512, 1, 1}, {}, 1, false, true, device->subgroup_size);
++    }
+     ggml_vk_create_pipeline(device, device->pipeline_clip_rows_f32, "clip_rows_f32", clip_rows_f32_len, clip_rows_f32_data, "main", 3, sizeof(vk_op_clip_rows_push_constants), {1, 1, 1}, { device->subgroup_size }, 1, true);
+     ggml_vk_create_pipeline(device, device->pipeline_cross_entropy_loss_f32, "cross_entropy_loss_f32", cross_entropy_loss_f32_len, cross_entropy_loss_f32_data, "main", 3, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_cross_entropy_loss_f32_wg512, "cross_entropy_loss_f32_wg512", cross_entropy_loss_f32_len, cross_entropy_loss_f32_data, "main", 3, sizeof(vk_op_push_constants), {1, 1, 1}, { 512 }, 1);
+@@ -13333,6 +13337,29 @@ void ggml_vk_situ_dispatch_fused(ggml_backend_vk_context * ctx, vk_context& subc
+         pc, { pc.ne, 1, 1 });
+ }
+ 
++void ggml_vk_mix_dispatch_fused(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cgraph * cgraph, int node_idx) {
++    const ggml_tensor * scores = cgraph->nodes[node_idx];
++    const ggml_tensor * sm     = cgraph->nodes[node_idx + 1];
++    ggml_tensor *       dst    = cgraph->nodes[node_idx + 3];
++    const ggml_tensor * states = scores->src[0];
++    const ggml_tensor * query  = scores->src[1];
++
++    vk_pipeline pipeline = ctx->device->pipeline_mix_f32;
++    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++
++    vk_op_mix_push_constants pc{};
++    pc.k       = (uint32_t) states->ne[0];
++    pc.n_depth = (uint32_t) states->ne[1];
++    pc.n_q     = (uint32_t) query->ne[1];
++    pc.s_nb1   = (uint32_t) (states->nb[1] / sizeof(float));
++    pc.q_nb1   = (uint32_t) (query->nb[1] / sizeof(float));
++    pc.d_nb1   = (uint32_t) (dst->nb[1] / sizeof(float));
++    pc.scale   = ggml_get_op_params_f32(sm, 0);
++    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
++        { ggml_vk_tensor_subbuffer(ctx, states), ggml_vk_tensor_subbuffer(ctx, query), ggml_vk_tensor_subbuffer(ctx, dst) },
++        pc, { pc.k, 1, 1 });
++}
++
+ void ggml_vk_control_tail_dispatch_fused(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cgraph * cgraph, int node_idx) {
+     const ggml_tensor * tanh_f = cgraph->nodes[node_idx];
+     const ggml_tensor * mul_f  = cgraph->nodes[node_idx + 1];
+@@ -14247,6 +14274,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+ 
+         break;
+     case GGML_OP_MUL_MAT:
++        if (ctx->fused_mix) {
++            ggml_vk_mix_dispatch_fused(ctx, compute_ctx, cgraph, node_idx);
++            break;
++        }
+         ggml_vk_mul_mat(ctx, compute_ctx, cgraph, node_idx);
+ 
+         break;
+@@ -15936,6 +15967,44 @@ bool ggml_vk_can_fuse_situ(const ggml_backend_vk_context * ctx, const struct ggm
+     return true;
+ }
+ 
++// inkling2 mix() for one token, see mix.comp
++bool ggml_vk_can_fuse_mix(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
++    static const bool disabled = getenv("GGML_VK_DISABLE_MIX") != nullptr;
++    if (disabled || !ctx->device->pipeline_mix_f32 ||
++        !ggml_can_fuse_subgraph(cgraph, node_idx, mix_pattern, { node_idx + 3 }) ||
++        !ggml_check_edges(cgraph, node_idx, mix_edges)) {
++        return false;
++    }
++    const ggml_tensor * scores = cgraph->nodes[node_idx];
++    const ggml_tensor * sm     = cgraph->nodes[node_idx + 1];
++    const ggml_tensor * cont   = cgraph->nodes[node_idx + 2];
++    const ggml_tensor * dst    = cgraph->nodes[node_idx + 3];
++    const ggml_tensor * states = scores->src[0];
++    const ggml_tensor * query  = scores->src[1];
++    const ggml_tensor * tr     = cont->src[0];
++    // the CONT copies the transpose of the same states
++    if (tr->op != GGML_OP_TRANSPOSE || tr->src[0] != states) {
++        return false;
++    }
++    // no mask, no sinks, no ALiBi
++    if (sm->src[1] || sm->src[2] || ggml_get_op_params_f32(sm, 1) != 0.0f) {
++        return false;
++    }
++    const int64_t k = states->ne[0];
++    for (const ggml_tensor * t : { states, query, scores, sm, cont, dst }) {
++        if (t->type != GGML_TYPE_F32 || t->ne[2] != 1 || t->ne[3] != 1) {
++            return false;
++        }
++    }
++    if (states->ne[1] < 2 || states->ne[1] > 8 || query->ne[0] != k || query->ne[1] < 1 || query->ne[1] > 8 ||
++        states->nb[0] != sizeof(float) || query->nb[0] != sizeof(float) || k % 4 != 0 ||
++        states->nb[1] % sizeof(float) != 0 || query->nb[1] % sizeof(float) != 0 ||
++        dst->ne[0] != k || dst->ne[1] != query->ne[1] || !ggml_is_contiguous(dst)) {
++        return false;
++    }
++    return !ggml_vk_tensors_overlap(dst, states, false) && !ggml_vk_tensors_overlap(dst, query, false);
++}
++
+ bool ggml_vk_can_fuse_control_tail(const struct ggml_cgraph * cgraph, int node_idx) {
+     if (!ggml_can_fuse_subgraph(cgraph, node_idx, control_tail_pattern, { node_idx + 5 }) ||
+         !ggml_check_edges(cgraph, node_idx, control_tail_edges)) {
+@@ -16375,6 +16444,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         ctx->fused_clip_rows = false;
+         ctx->fused_control_tail = false;
+         ctx->fused_situ = false;
++        ctx->fused_mix = false;
+         ctx->fused_moe_wsum = false;
+         ctx->fused_moe_wsum_s = false;
+         ctx->fused_cont_smallk = false;
+@@ -16400,6 +16470,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 ctx->fused_shortconv = true;
+                 fusion_string = "SHORTCONV";
+                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
++            } else if (ggml_vk_can_fuse_mix(ctx, cgraph, i)) {
++                ctx->num_additional_fused_ops = mix_pattern.size() - 1;
++                ctx->fused_mix = true;
++                fusion_string = "MIX";
++                // every workgroup reads all the states and queries
++                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+             } else if (ggml_vk_can_fuse_cont_smallk(ctx, cgraph, i)) {
+                 ctx->num_additional_fused_ops = 1;
+                 ctx->fused_cont_smallk = true;
+@@ -16675,6 +16751,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 ctx->fused_clip_rows = false;
+                 ctx->fused_control_tail = false;
+                 ctx->fused_situ = false;
++                ctx->fused_mix = false;
+                 ctx->fused_moe_wsum = false;
+                 ctx->fused_moe_wsum_s = false;
+                 ctx->fused_cont_smallk = false;
+@@ -17064,6 +17141,34 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+         }
+     }
+ 
++    // inkling2 mix(): MUL_MAT (scores) -> SOFT_MAX -> MUL_MAT, with the CONT of the transposed states as its other
++    // input, see ggml_vk_can_fuse_mix. Two mixes of the same stack would be interleaved.
++    for (int i = 0; i < graph->n_nodes; ++i) {
++        const ggml_tensor * scores = graph->nodes[i];
++        if (scores->op != GGML_OP_MUL_MAT || shortconv_root[i] >= 0 || scores->ne[2] != 1 || scores->ne[3] != 1) {
++            continue;
++        }
++        const int sm = sole_consumer(scores, GGML_OP_SOFT_MAX);
++        const int mm = sm < 0 ? -1 : sole_consumer(graph->nodes[sm], GGML_OP_MUL_MAT);
++        if (mm < 0 || shortconv_root[sm] >= 0 || shortconv_root[mm] >= 0 || graph->nodes[mm]->src[1] != graph->nodes[sm]) {
++            continue;
++        }
++        auto ci = node_index.find(graph->nodes[mm]->src[0]);
++        if (ci == node_index.end() || shortconv_root[ci->second] >= 0 || sole_consumer(graph->nodes[ci->second], GGML_OP_MUL_MAT) != mm) {
++            continue;
++        }
++        const ggml_tensor * cont = graph->nodes[ci->second];
++        if (cont->op != GGML_OP_CONT || cont->src[0]->op != GGML_OP_TRANSPOSE || cont->src[0]->src[0] != scores->src[0]) {
++            continue;
++        }
++        const std::vector<int> group = { i, sm, ci->second, mm };
++        const int root = *std::min_element(group.begin(), group.end());
++        shortconv_groups[root] = group;
++        for (int m : group) {
++            shortconv_root[m] = root;
++        }
++    }
++
+     // the CONT and smallk MUL_MAT pairs moved together above
+     for (int i = 0; i + 1 < graph->n_nodes; ++i) {
+         const ggml_tensor * cont = graph->nodes[i];
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mix.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mix.comp
+new file mode 100644
+index 0000000..d42a4d2
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mix.comp
+@@ -0,0 +1,148 @@
++#version 450
++
++#extension GL_EXT_control_flow_attributes : enable
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_shader_subgroup_arithmetic : require
++
++// Fused inkling2 mix() for one token: MUL_MAT (scores = states x queries), SOFT_MAX over the depth,
++// CONT (transpose of states) and MUL_MAT (out = states^T x probs).
++// Every workgroup computes all scores and probs, then each thread writes one channel of every query.
++// The sums are the ones of the unfused shaders: mul_mat_vec (K_PER_ITER 4, subgroupAdd),
++// soft_max (tree over BLOCK_SIZE slots) and mul_mat_smallk / mul_mat_vec with K <= 8.
++layout (binding = 0) readonly  buffer S {float data_s[];};  // states  [k, n_depth], rows s_nb1 apart
++layout (binding = 1) readonly  buffer Q {float data_q[];};  // queries [k, n_q], rows q_nb1 apart
++layout (binding = 2) writeonly buffer D {float data_d[];};  // out     [k, n_q], rows d_nb1 apart
++
++layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
++
++layout (push_constant) uniform parameter {
++    uint k;
++    uint n_depth;   // 2..8
++    uint n_q;       // 1..8
++    uint s_nb1; uint q_nb1; uint d_nb1;
++    float scale;
++    uint zero;      // always 0: an optimization fence the compiler cannot fold
++} p;
++
++#define MAX_DEPTH 8
++#define MAX_Q 8
++#define MAX_ITERS 12
++
++shared float sh_scores[MAX_DEPTH * MAX_Q];
++shared float sh_probs[MAX_DEPTH * MAX_Q];
++
++float fence(float x) {
++    return uintBitsToFloat(floatBitsToUint(x) ^ p.zero);
++}
++
++float a_reg[MAX_DEPTH];
++uint b_q;
++
++float a_at(uint i) { return a_reg[i]; }
++float b_at(uint i) { return sh_probs[i * MAX_Q + b_q]; }
++
++// mul_mat_smallk.comp: dot() over products [first, first + len) with the vector width of mul_mat_vec
++float partial(uint first, uint len) {
++    if (len >= 4) {
++        return dot(vec4(a_at(first), a_at(first + 1), a_at(first + 2), a_at(first + 3)),
++                   vec4(b_at(first), b_at(first + 1), b_at(first + 2), b_at(first + 3)));
++    }
++    if (len == 3) {
++        return dot(vec3(a_at(first), a_at(first + 1), a_at(first + 2)),
++                   vec3(b_at(first), b_at(first + 1), b_at(first + 2)));
++    }
++    if (len == 2) {
++        float acc = float(p.n_depth >> 31);
++        acc += dot(vec2(a_at(first), a_at(first + 1)), vec2(b_at(first), b_at(first + 1)));
++        return acc;
++    }
++    return a_at(first) * b_at(first);
++}
++
++void main() {
++    const uint tid  = gl_LocalInvocationID.x;
++    const uint lane = gl_SubgroupInvocationID;
++
++    // scores: one subgroup per (depth, query) pair, the lanes and sum of mul_mat_vec (BLOCK_SIZE = subgroup size)
++    // the states of this thread's channel, loaded while the scores are computed
++    const uint row = gl_GlobalInvocationID.x;
++    [[unroll]] for (uint d = 0; d < MAX_DEPTH; ++d) {
++        a_reg[d] = d < p.n_depth && row < p.k ? data_s[row + d * p.s_nb1] : 0.0;
++    }
++
++    const uint n_pairs = p.n_depth * p.n_q;
++    const uint stride = 4 * gl_SubgroupSize;
++    for (uint pi = gl_SubgroupID; pi < n_pairs; pi += gl_NumSubgroups) {
++        const uint d = pi / p.n_q;
++        const uint q = pi % p.n_q;
++        const uint s0 = d * p.s_nb1;
++        const uint q0 = q * p.q_nb1;
++        float temp = 0.0;
++        if (p.k <= MAX_ITERS * stride) {
++            // all loads first, then the same sequence of adds as the loop below
++            vec4 v[MAX_ITERS], b[MAX_ITERS];
++            [[unroll]] for (uint it = 0; it < MAX_ITERS; ++it) {
++                const uint col = it * stride + 4 * lane;
++                if (col < p.k) {
++                    v[it] = vec4(data_s[s0 + col], data_s[s0 + col + 1], data_s[s0 + col + 2], data_s[s0 + col + 3]);
++                    b[it] = vec4(data_q[q0 + col], data_q[q0 + col + 1], data_q[q0 + col + 2], data_q[q0 + col + 3]);
++                }
++            }
++            [[unroll]] for (uint it = 0; it < MAX_ITERS; ++it) {
++                if (it * stride + 4 * lane < p.k) {
++                    temp += dot(v[it], b[it]);
++                }
++            }
++        } else {
++            for (uint col = 4 * lane; col < p.k; col += stride) {
++                const vec4 v = vec4(data_s[s0 + col], data_s[s0 + col + 1], data_s[s0 + col + 2], data_s[s0 + col + 3]);
++                const vec4 b = vec4(data_q[q0 + col], data_q[q0 + col + 1], data_q[q0 + col + 2], data_q[q0 + col + 3]);
++                temp += dot(v, b);
++            }
++        }
++        temp = subgroupAdd(temp);
++        if (lane == 0) {
++            sh_scores[d * MAX_Q + q] = temp;
++        }
++    }
++    barrier();
++
++    // soft_max.comp with one value per slot: max, exp(x - max), then the tree sum over the slots,
++    // where slots past n_depth hold 0 and adding them changes nothing
++    if (tid < p.n_q) {
++        float e[MAX_DEPTH];
++        float max_val = uintBitsToFloat(0xFF800000);
++        [[unroll]] for (uint d = 0; d < MAX_DEPTH; ++d) {
++            e[d] = 0.0;
++            if (d < p.n_depth) {
++                e[d] = fence(sh_scores[d * MAX_Q + tid] * p.scale);
++                max_val = max(max_val, e[d]);
++            }
++        }
++        [[unroll]] for (uint d = 0; d < MAX_DEPTH; ++d) {
++            if (d < p.n_depth) {
++                e[d] = fence(exp(e[d] - max_val));
++            }
++        }
++        const float sum = ((e[0] + e[4]) + (e[2] + e[6])) + ((e[1] + e[5]) + (e[3] + e[7]));
++        const float rcpdivisor = 1.0/sum;
++        [[unroll]] for (uint d = 0; d < MAX_DEPTH; ++d) {
++            if (d < p.n_depth) {
++                sh_probs[d * MAX_Q + tid] = e[d] * rcpdivisor;
++            }
++        }
++    }
++    barrier();
++
++    if (row >= p.k) {
++        return;
++    }
++    for (uint q = 0; q < p.n_q; ++q) {
++        b_q = q;
++        float sum = partial(0, min(p.n_depth, 4u));
++        if (p.n_depth > 4) {
++            sum += partial(4, p.n_depth - 4);
++        }
++        data_d[row + q * p.d_nb1] = sum;
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index a1d8b55..48fa4ca 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1116,6 +1116,7 @@ void process_shaders() {
+     string_to_spv("rel_bias_sink_f16", "rel_bias_mask.comp", {{"SINK", "1"}});
+     string_to_spv("shortconv_f32", "shortconv.comp", {});
+     string_to_spv("mul_mat_smallk_f32", "mul_mat_smallk.comp", {});
++    string_to_spv("mix_f32", "mix.comp", {});
+ 
+     string_to_spv("snake_f32",  "snake.comp", {{"DATA_A_F32", "1"},  {"A_TYPE", "float"},     {"D_TYPE", "float"}});
+     string_to_spv("snake_f16",  "snake.comp", {{"DATA_A_F16", "1"},  {"A_TYPE", "float16_t"}, {"D_TYPE", "float16_t"}});
+-- 
+2.56.1
+

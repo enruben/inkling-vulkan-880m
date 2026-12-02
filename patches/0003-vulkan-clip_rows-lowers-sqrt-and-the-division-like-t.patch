@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Rub=C3=A9n=20Fern=C3=A1ndez?= <129730697+enruben@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 14:59:45 +0100
+Subject: [PATCH 03/25] vulkan: clip_rows lowers sqrt and the division like the
+ unfused shaders
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-vulkan/vulkan-shaders/clip_rows.comp | 13 ++++++-------
+ 1 file changed, 6 insertions(+), 7 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/clip_rows.comp b/ggml/src/ggml-vulkan/vulkan-shaders/clip_rows.comp
+index c7b7580..af233f4 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/clip_rows.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/clip_rows.comp
+@@ -46,8 +46,8 @@ void main() {
+ 
+     for (uint i = col; i < p.n_cols; i += BLOCK_SIZE) {
+         const float x = load_x(row, i);
+-        precise float sq = x * x;
+-        precise float acc = tmp[col] + sq;
++        // precise keeps x*x rounded before the add, like the separate SQR and SUM_ROWS
++        precise float acc = tmp[col] + x * x;
+         tmp[col] = acc;
+     }
+ 
+@@ -59,12 +59,11 @@ void main() {
+         barrier();
+     }
+ 
+-    precise float norm = sqrt(tmp[0]);
+-    norm = norm * p.s + p.b;
+-    precise float f = clamp(p.t / norm, p.lo, p.hi);
++    // no precise here: sqrt and the division must lower like the unfused SQRT and DIV shaders
++    const float norm = sqrt(tmp[0]) * p.s + p.b;
++    const float f = clamp(p.t / norm, p.lo, p.hi);
+ 
+     for (uint i = col; i < p.n_cols; i += BLOCK_SIZE) {
+-        precise float y = load_x(row, i) * f;
+-        data_d[row * p.n_cols + i] = y;
++        data_d[row * p.n_cols + i] = load_x(row, i) * f;
+     }
+ }
+-- 
+2.56.1
+

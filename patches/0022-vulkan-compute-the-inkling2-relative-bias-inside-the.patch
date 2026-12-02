@@ -1,0 +1,658 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Rub=C3=A9n=20Fern=C3=A1ndez?= <129730697+enruben@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 23:53:55 +0100
+Subject: [PATCH 22/25] vulkan: compute the inkling2 relative bias inside the
+ flipped coopmat1 flash attention (fa_rel)
+
+inkling2 builds a per-head f16 mask [n_kv, n_tokens, n_head] (REL_BIAS_SINK) that flash
+attention reads, and the mask_opt pass reads again. The model now hangs the mask's sources on
+the flash attention node (src[6] projection, src[7] sink, src[8] base mask, src[9] positions of
+the cells and the tokens, a new graph input), which also keeps them alive until then.
+
+The Vulkan backend skips the REL_BIAS_SINK dispatch for such a mask. The flipped coopmat1
+shader then computes f16(f32(f32(proj[bucket] - sink) + mask)) itself, with the bucket from the
+positions, reads the base mask only on tiles that mask_opt (now on the base mask) does not mark
+all-zero, and rounds to f16 in integer arithmetic so that the compiler cannot fold the round
+trip. Every other path writes the per-head mask from the positions first. The bucket count rides
+in the high 16 bits of the k_num push constant (the struct is at the 128-byte minimum).
+
+Bit-exact against the materialized mask (tools/fa_rel_test, GGML_VK_DISABLE_FA_REL_BIAS=1).
+GGML_VK_FA_REL_FALLBACK and GGML_VK_DEBUG_FA_REL are debug switches; GGML_VK_MMID_TILE forces
+the MUL_MAT_ID tile.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-common.h     |   4 +
+ .../ggml-vulkan/ggml-vulkan-push-constants.h  |   7 +
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |   7 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 131 ++++++++++++++++--
+ .../vulkan-shaders/flash_attn_base.glsl       |  15 +-
+ .../vulkan-shaders/flash_attn_cm1_flip.comp   |  56 +++++++-
+ .../vulkan-shaders/rel_bias_mask.comp         |  11 +-
+ src/llama-graph.cpp                           |  18 +++
+ src/llama-graph.h                             |   5 +
+ src/llama-kv-cache.cpp                        |  20 +++
+ src/llama-kv-cache.h                          |   4 +
+ src/models/inkling2.cpp                       |  23 ++-
+ 12 files changed, 274 insertions(+), 27 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-common.h b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+index ea3b3b4..128d69d 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-common.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+@@ -129,6 +129,10 @@ void ggml_vk_add(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_t
+ void ggml_vk_out_prod(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+ void ggml_vk_sub(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+ void ggml_vk_mul(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
++// writes the inkling2 per-head mask f16(table - sinks + mask) gathered by rel_pos (sink) or f16(table + mask)
++void ggml_vk_rel_bias_sink_dispatch(ggml_backend_vk_context * ctx, vk_context& subctx, bool sink,
++        const ggml_tensor * table, const ggml_tensor * sinks, const ggml_tensor * rel_pos, bool positions,
++        const ggml_tensor * mask, ggml_tensor * dst);
+ int ggml_vk_unary_mul_op_index(ggml_unary_op op);
+ void ggml_vk_unary_mul(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx);
+ void ggml_vk_div(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index 58cc466..e130b8c 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -153,11 +153,17 @@ struct vk_flash_attn_push_constants {
+ 
+     uint32_t gqa_ratio;
+     uint32_t split_kv;
++    // the split count; the flipped coopmat1 shader takes the inkling2 relative bias (bindings 8-10) in the high
++    // 16 bits: the number of buckets of the contiguous projection [n_bucket, n_head, N], 0 = off
+     uint32_t k_num;
+ };
+ 
+ static_assert(sizeof(vk_flash_attn_push_constants) <= 128, "sizeof(vk_flash_attn_push_constants) must be <= 128");
+ 
++// bindings of the flipped coopmat1 flash attention: q, k, v, mask, sinks, dst, mask opt, sparse, and the inkling2
++// relative bias projection, sink and positions
++static constexpr uint32_t fa_rel_param_count = 11;
++
+ struct vk_xe_fa_push_constants {
+     uint32_t neq1;
+     uint32_t neq2;
+@@ -741,6 +747,7 @@ struct vk_op_rel_bias_mask_push_constants {
+     uint32_t m_nb0; uint32_t m_nb1;
+     uint32_t s_nb1; uint32_t s_nb2;
+     uint32_t zero;
++    uint32_t pos_extent; // != 0: binding 1 holds the positions (cells, then tokens) and the bucket is clamped to it
+ };
+ 
+ struct vk_op_moe_wsum_push_constants {
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 2fd0b31..c8bbff0 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -4,6 +4,9 @@
+ 
+ #include <vulkan/vulkan_core.h>
+ 
++#include <unordered_map>
++#include <unordered_set>
++
+ #if defined(GGML_VULKAN_RUN_TESTS) || defined(GGML_VULKAN_CHECK_RESULTS)
+ #include <chrono>
+ #include "ggml-cpu.h"
+@@ -1480,6 +1483,10 @@ struct ggml_backend_vk_context {
+     bool fused_cont_smallk {};
+     bool fused_rel_bias_mask {};
+     bool fused_rel_bias_sink {};
++    // inkling2: per-head masks (REL_BIAS_SINK outputs) whose flash attention carries the mask sources
++    // (src[5..9]) -> that flash attention, and the masks left unwritten for it (see ggml_vk_flash_attn)
++    std::unordered_map<const ggml_tensor *, const ggml_tensor *> rel_mask_fa;
++    std::unordered_set<const ggml_tensor *> rel_mask_deferred;
+     bool fused_shortconv {};
+     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
+ 
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index c569c08..e5e5d23 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -2410,7 +2410,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+                 else        { spv_data = flash_attn_f32_f16_f16acc_cm1_data; spv_size = flash_attn_f32_f16_f16acc_cm1_len; }
+                 name = aligned ? "flash_attn_f32_f16_aligned_cm1" : "flash_attn_f32_f16_cm1";
+             }
+-            ggml_vk_create_pipeline(device, fa.second, name, spv_size, spv_data, "main", 8,
++            // the flipped shader also binds the inkling2 relative bias sources (bindings 8-10)
++            ggml_vk_create_pipeline(device, fa.second, name, spv_size, spv_data, "main", flip ? fa_rel_param_count : 8,
+                                     sizeof(vk_flash_attn_push_constants), {Br, 1, 1},
+                                     get_fa_spec_constants(fa.first), aligned ? Bc : 1, true,
+                                     !fa_ds, !fa_ds ? fa_sgs : 0);
+@@ -6889,6 +6890,9 @@ static vk_pipeline ggml_vk_guess_matmul_pipeline_map(ggml_backend_vk_context * c
+         uint32_t m, uint32_t n, bool aligned, bool mul_mat_id) {
+     auto& selector = mul_mat_id ? ctx->device->matmul_id_tile_selector : ctx->device->matmul_tile_selector;
+     uint32_t idx = selector(m, n, 0, ctx->device->shader_core_count, configs);
++    // debug: GGML_VK_MMID_TILE=i forces tile config i (0 small, 1 medium, 2 large) for MUL_MAT_ID
++    static const int force_id_tile = getenv("GGML_VK_MMID_TILE") ? atoi(getenv("GGML_VK_MMID_TILE")) : -1;
++    if (mul_mat_id && force_id_tile >= 0) idx = (uint32_t)force_id_tile;
+     if (idx >= configs.size()) idx = (uint32_t)configs.size() - 1;
+     return (aligned && configs[idx].aligned) ? configs[idx].aligned : configs[idx].unaligned;
+ }
+@@ -6898,6 +6902,9 @@ static uint32_t ggml_vk_guess_matmul_pipeline_align_map(ggml_backend_vk_context
+         uint32_t m, uint32_t n, bool mul_mat_id) {
+     auto& selector = mul_mat_id ? ctx->device->matmul_id_tile_selector : ctx->device->matmul_tile_selector;
+     uint32_t idx = selector(m, n, 0, ctx->device->shader_core_count, configs);
++    // debug: GGML_VK_MMID_TILE=i forces tile config i (0 small, 1 medium, 2 large) for MUL_MAT_ID
++    static const int force_id_tile = getenv("GGML_VK_MMID_TILE") ? atoi(getenv("GGML_VK_MMID_TILE")) : -1;
++    if (mul_mat_id && force_id_tile >= 0) idx = (uint32_t)force_id_tile;
+     if (idx >= configs.size()) idx = (uint32_t)configs.size() - 1;
+     return configs[idx].align;
+ }
+@@ -9098,10 +9105,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+     GGML_TENSOR_LOCALS(int64_t, ne,  dst, ne)
+     GGML_TENSOR_LOCALS(size_t,  nb,  dst, nb)
+ 
+-    const uint32_t nem0 = mask ? mask->ne[0] : 0;
+-    const uint32_t nem1 = mask ? mask->ne[1] : 0;
+-    const uint32_t nem2 = mask ? mask->ne[2] : 0;
+-    const uint32_t nem3 = mask ? mask->ne[3] : 0;
++    uint32_t nem0 = mask ? mask->ne[0] : 0;
++    uint32_t nem1 = mask ? mask->ne[1] : 0;
++    uint32_t nem2 = mask ? mask->ne[2] : 0;
++    uint32_t nem3 = mask ? mask->ne[3] : 0;
+ 
+     const uint32_t HSK = nek0;
+     const uint32_t HSV = nev0;
+@@ -9272,6 +9279,46 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+         }
+     }
+ 
++    // inkling2: ggml_vk_rel_bias_mask_dispatch_fused left this per-head mask unwritten. The flipped coopmat1 shader
++    // computes the bias from the projection, the sink and the positions, and reads the base mask instead; any other
++    // path gets the mask written here
++    uint32_t rel_n_bucket = 0;
++    const ggml_tensor * rel_proj = nullptr;
++    const ggml_tensor * rel_sink = nullptr;
++    const ggml_tensor * rel_positions = nullptr;
++    if (mask && ctx->rel_mask_deferred.count(mask)) {
++        const ggml_tensor * base = dst->src[8];
++        rel_proj      = dst->src[6];
++        rel_sink      = dst->src[7];
++        rel_positions = dst->src[9];
++        // debug: GGML_VK_FA_REL_FALLBACK always writes the per-head mask from the positions
++        static const bool force_fallback = getenv("GGML_VK_FA_REL_FALLBACK") != nullptr;
++        const bool rel = !force_fallback && tuning_params.flip && tuning_params.path == FA_COOPMAT1 && !use_sparse && gqa_ratio == 1 &&
++            mask->ne[0] == KV && mask->ne[2] == neq2 && mask->ne[3] == 1 && neq3 == 1 &&
++            base->type == GGML_TYPE_F16 && base->ne[0] == KV && base->ne[1] == mask->ne[1] && base->ne[2] == 1 && base->ne[3] == 1 &&
++            base->nb[1] == (size_t) KV * sizeof(ggml_fp16_t) &&
++            rel_proj->type == GGML_TYPE_F32 && ggml_is_contiguous(rel_proj) && rel_proj->ne[1] == neq2 && rel_proj->ne[2] == neq1 &&
++            rel_proj->ne[0] >= 2 &&
++            rel_sink->type == GGML_TYPE_F32 && ggml_is_contiguous(rel_sink) && rel_sink->ne[0] == 1 && rel_sink->ne[1] == neq2 && rel_sink->ne[2] == neq1 &&
++            rel_positions->type == GGML_TYPE_I32 && rel_positions->ne[0] == (int64_t) KV + neq1;
++        // debug: GGML_VK_DEBUG_FA_REL reports each choice
++        static const bool report = getenv("GGML_VK_DEBUG_FA_REL") != nullptr;
++        if (report) {
++            fprintf(stderr, "FA_REL %s N=%u KV=%u flip=%d\n", rel ? "shader" : "fallback", N, KV, (int) tuning_params.flip);
++        }
++        if (rel) {
++            rel_n_bucket = (uint32_t) rel_proj->ne[0];
++            mask = base;
++            nem0 = (uint32_t) base->ne[0];
++            nem1 = (uint32_t) base->ne[1];
++            nem2 = 1;
++            nem3 = 1;
++        } else {
++            ggml_vk_rel_bias_sink_dispatch(ctx, subctx, true, rel_proj, rel_sink, rel_positions, true, base, const_cast<ggml_tensor *>(mask));
++            ggml_vk_sync_buffers(ctx, subctx);
++        }
++    }
++
+     // Need to use the coopmat2 variant that clamps loads when HSK/HSV aren't sufficiently aligned.
+     if (((HSK | HSV) % 16) != 0 && tuning_params.path == FA_COOPMAT2) {
+         aligned = false;
+@@ -9624,7 +9671,13 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+                                               v_stride, nbv2_eff, nbv3_eff,
+                                               scale, max_bias, logit_softcap,
+                                               mask_n_head_log2, m0, m1,
+-                                              gqa_ratio, split_kv, split_k };
++                                              gqa_ratio, split_kv, split_k | (rel_n_bucket << 16) };
++    GGML_ASSERT(split_k < 65536 && rel_n_bucket < 65536);
++    GGML_ASSERT(rel_n_bucket == 0 || pipeline->parameter_count == fa_rel_param_count);
++    const vk_subbuffer rel_proj_buf = rel_n_bucket ? ggml_vk_tensor_subbuffer(ctx, rel_proj)      : q_buf;
++    const vk_subbuffer rel_sink_buf = rel_n_bucket ? ggml_vk_tensor_subbuffer(ctx, rel_sink)      : q_buf;
++    const vk_subbuffer rel_pos_buf  = rel_n_bucket ? ggml_vk_tensor_subbuffer(ctx, rel_positions) : q_buf;
++    const bool fa_rel_bindings = pipeline && pipeline->parameter_count == fa_rel_param_count;
+ 
+     if (xe_fa_opt) {
+         uint32_t head_stride_q = uint32_t(nbq2 / ggml_type_size(q->type));
+@@ -9697,9 +9750,16 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+         }
+ 
+         vk_subbuffer split_k_buf = ggml_vk_subbuffer(ctx, ctx->prealloc_split_k, 0);
+-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+-                                    {q_buf, k_buf, v_buf, mask_buf, sinks_buf, split_k_buf, mask_opt_buf, sparse_buf},
+-                                    pc, { dispatch_x, workgroups_y, workgroups_z });
++        if (fa_rel_bindings) {
++            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
++                                        {q_buf, k_buf, v_buf, mask_buf, sinks_buf, split_k_buf, mask_opt_buf, sparse_buf,
++                                         rel_proj_buf, rel_sink_buf, rel_pos_buf},
++                                        pc, { dispatch_x, workgroups_y, workgroups_z });
++        } else {
++            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
++                                        {q_buf, k_buf, v_buf, mask_buf, sinks_buf, split_k_buf, mask_opt_buf, sparse_buf},
++                                        pc, { dispatch_x, workgroups_y, workgroups_z });
++        }
+ 
+         ggml_vk_sync_buffers(ctx, subctx);
+         const vk_op_flash_attn_split_k_reduce_push_constants pc2 = { HSV, (uint32_t)ne1, (uint32_t)ne2, (uint32_t)ne3, split_k, (sinks != nullptr) };
+@@ -9712,9 +9772,16 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+             // When using gqa, we want one actual workgroup per batch, so cancel out wg_denoms
+             workgroups_x *= pipeline->wg_denoms[0];
+         }
+-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+-                                    {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, mask_opt_buf, sparse_buf},
+-                                    pc, { workgroups_x, workgroups_y, workgroups_z });
++        if (fa_rel_bindings) {
++            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
++                                        {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, mask_opt_buf, sparse_buf,
++                                         rel_proj_buf, rel_sink_buf, rel_pos_buf},
++                                        pc, { workgroups_x, workgroups_y, workgroups_z });
++        } else {
++            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
++                                        {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, mask_opt_buf, sparse_buf},
++                                        pc, { workgroups_x, workgroups_y, workgroups_z });
++        }
+     }
+ 
+     if (use_dequant_kv) {
+@@ -13157,6 +13224,22 @@ void ggml_vk_rel_bias_mask_dispatch_fused(ggml_backend_vk_context * ctx, vk_cont
+     const ggml_tensor * rel_pos  = get_rows->src[1];
+     const ggml_tensor * mask     = cast->src[0];
+ 
++    if (sink) {
++        // the flash attention reading this mask has its sources: it computes the bias itself, or writes the mask then
++        auto it = ctx->rel_mask_fa.find(dst);
++        if (it != ctx->rel_mask_fa.end() && it->second->src[6] == table && it->second->src[7] == sub->src[1] &&
++            it->second->src[8] == mask && dst->ne[3] == 1 && rel_pos->ne[0] == dst->ne[0] &&
++            it->second->src[9]->ne[0] == dst->ne[0] + dst->ne[1]) {
++            ctx->rel_mask_deferred.insert(dst);
++            return;
++        }
++    }
++    ggml_vk_rel_bias_sink_dispatch(ctx, subctx, sink, table, sink ? sub->src[1] : nullptr, rel_pos, false, mask, dst);
++}
++
++void ggml_vk_rel_bias_sink_dispatch(ggml_backend_vk_context * ctx, vk_context& subctx, bool sink,
++        const ggml_tensor * table, const ggml_tensor * sinks, const ggml_tensor * rel_pos, bool positions,
++        const ggml_tensor * mask, ggml_tensor * dst) {
+     vk_pipeline pipeline = sink ? ctx->device->pipeline_rel_bias_sink : ctx->device->pipeline_rel_bias_mask;
+     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+ 
+@@ -13172,12 +13255,17 @@ void ggml_vk_rel_bias_mask_dispatch_fused(ggml_backend_vk_context * ctx, vk_cont
+     pc.r_nb1 = (uint32_t) (rel_pos->nb[1] / sizeof(int32_t));
+     pc.m_nb0 = (uint32_t) (mask->nb[0] / sizeof(ggml_fp16_t));
+     pc.m_nb1 = (uint32_t) (mask->nb[1] / sizeof(ggml_fp16_t));
++    if (positions) {
++        // the buckets of the projection [n_bucket, n_head, n_tokens]: the last one is the clamp
++        GGML_ASSERT(sink && table->ne[0] >= 2);
++        pc.pos_extent = (uint32_t) table->ne[0] - 1;
++    }
+     if (sink) {
+-        pc.s_nb1 = (uint32_t) (sub->src[1]->nb[1] / sizeof(float));
+-        pc.s_nb2 = (uint32_t) (sub->src[1]->nb[2] / sizeof(float));
++        pc.s_nb1 = (uint32_t) (sinks->nb[1] / sizeof(float));
++        pc.s_nb2 = (uint32_t) (sinks->nb[2] / sizeof(float));
+         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+             { ggml_vk_tensor_subbuffer(ctx, table), ggml_vk_tensor_subbuffer(ctx, rel_pos),
+-              ggml_vk_tensor_subbuffer(ctx, mask), ggml_vk_tensor_subbuffer(ctx, dst), ggml_vk_tensor_subbuffer(ctx, sub->src[1]) },
++              ggml_vk_tensor_subbuffer(ctx, mask), ggml_vk_tensor_subbuffer(ctx, dst), ggml_vk_tensor_subbuffer(ctx, sinks) },
+             pc, { pc.n_kv, pc.n_tokens, 1 });
+         return;
+     }
+@@ -16116,6 +16204,19 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+     ctx->device->diag_prev_start = -1;
+     ctx->device->diag_prev_end = -1;
+ 
++    // debug: GGML_VK_DISABLE_FA_REL_BIAS keeps the materialized per-head mask of inkling2
++    static const bool disable_fa_rel = getenv("GGML_VK_DISABLE_FA_REL_BIAS") != nullptr;
++    ctx->rel_mask_fa.clear();
++    ctx->rel_mask_deferred.clear();
++    if (!disable_fa_rel) {
++        for (int i = 0; i < cgraph->n_nodes; ++i) {
++            const ggml_tensor * n = cgraph->nodes[i];
++            if (n->op == GGML_OP_FLASH_ATTN_EXT && n->src[3] && !n->src[5] && n->src[6] && n->src[7] && n->src[8] && n->src[9]) {
++                ctx->rel_mask_fa[n->src[3]] = n;
++            }
++        }
++    }
++
+     if (vk_instance.debug_utils_support) {
+         ctx->device->debug_cmdbuf_idx = 0;
+     }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl
+index 072edfa..cb8dd81 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl
+@@ -78,6 +78,9 @@ layout (push_constant) uniform parameter {
+     uint32_t k_num;
+ } p;
+ 
++// the split count: the flipped coopmat1 shader takes the inkling2 relative bias bucket count in the high 16 bits
++#define FA_K_NUM (p.k_num & 0xFFFF)
++
+ #define SINK_ENABLE_BIT (1<<24)
+ #define N_LOG2_MASK 0xFFFF
+ 
+@@ -164,16 +167,16 @@ void init_indices()
+     N = p.N;
+     KV = p.KV;
+ 
+-    if (p.k_num > 1) {
++    if (FA_K_NUM > 1) {
+         if (p.gqa_ratio > 1) {
+             i = 0;
+             // batch and split_k share gl_WorkGroupID.x
+-            gqa_iq1 = gl_WorkGroupID.x / p.k_num;
+-            split_k_index = gl_WorkGroupID.x % p.k_num;
++            gqa_iq1 = gl_WorkGroupID.x / FA_K_NUM;
++            split_k_index = gl_WorkGroupID.x % FA_K_NUM;
+         } else {
+             gqa_iq1 = 0;
+-            split_k_index = gl_WorkGroupID.x % p.k_num;
+-            i = gl_WorkGroupID.x / p.k_num;
++            split_k_index = gl_WorkGroupID.x % FA_K_NUM;
++            i = gl_WorkGroupID.x / FA_K_NUM;
+         }
+     } else if (p.gqa_ratio > 1) {
+         i = 0;
+@@ -229,7 +232,7 @@ void init_indices()
+         sparse_base = (((iq3 % p.nem3) * p.nem2 + (iq2 % p.nem2)) * p.nem1 + qrow) * p.split_kv;
+ 
+         uint32_t total_blocks = CEIL_DIV(p.split_kv, Bc);
+-        uint32_t per_blocks   = CEIL_DIV(total_blocks, p.k_num);
++        uint32_t per_blocks   = CEIL_DIV(total_blocks, FA_K_NUM);
+         start_j = min(split_k_index * per_blocks, total_blocks);
+         end_j   = min((split_k_index + 1) * per_blocks, total_blocks);
+     }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_cm1_flip.comp b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_cm1_flip.comp
+index 6d8641a..7075814 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_cm1_flip.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_cm1_flip.comp
+@@ -26,6 +26,37 @@ layout (binding = 2) readonly buffer VU {uvec4 data_vu[];};
+ layout (binding = 2) readonly buffer VF4 {FLOAT_TYPEV4 data_vf4[];};
+ layout (binding = 3) readonly buffer M {float16_t data_m[];};
+ 
++// inkling2 relative bias, REL_N_BUCKET != 0 (the high 16 bits of p.k_num): binding 3 holds the base mask [KV, nem1] (nem2 = nem3 = 1) and the
++// bias of head h is f16(f32(f32(proj[bucket, h, row] - sink[h, row]) + mask[kv, row])), bucket = clamp of the distance,
++// the same values and roundings as the rel_bias_mask shader's per-head mask
++layout (binding = 8) readonly buffer RP {float data_rel_proj[];};      // [n_bucket, n_head, N], contiguous
++layout (binding = 9) readonly buffer RS {float data_rel_sink[];};      // [n_head, N], contiguous
++layout (binding = 10) readonly buffer RQ {int32_t data_rel_pos[];};    // [KV] cell positions (INT32_MAX empty), then [N] rows
++// p.k_num: the split count, and the number of buckets in the high 16 bits (0 = no relative bias)
++#define K_NUM FA_K_NUM
++#define REL_N_BUCKET (p.k_num >> 16)
++
++// x rounded to the nearest f16 (ties to even), as f32: the value the rel_bias_mask shader stores. Integer arithmetic,
++// so the compiler cannot fold the f32 -> f16 -> f32 round trip or round it another way
++float rel_round_f16(const float x) {
++    const uint32_t u    = floatBitsToUint(x);
++    const uint32_t sign = u & 0x80000000u;
++    uint32_t       a    = u & 0x7FFFFFFFu;
++    if (a >= 0x7F800000u) {
++        return x;                                       // inf, nan
++    }
++    if (a >= 0x477FF000u) {
++        return uintBitsToFloat(sign | 0x7F800000u);     // from 65520 up: the f16 overflows to inf
++    }
++    if (a < 0x38800000u) {
++        // below 2^-14: f16 subnormals, multiples of 2^-24
++        const float q = roundEven(uintBitsToFloat(a) * 16777216.0);
++        return uintBitsToFloat(sign | floatBitsToUint(q * 5.9604644775390625e-8));
++    }
++    a = (a + 0x0FFFu + ((a >> 13) & 1u)) & ~0x1FFFu;    // 10 of 23 mantissa bits, ties to even
++    return uintBitsToFloat(sign | a);
++}
++
+ const uint32_t D_pad = HSK_pad > HSV_pad ? HSK_pad : HSV_pad;
+ 
+ // Flipped coopmat1 FA: each subgroup owns 16 Q rows and the full head dim. K/V tiles are either
+@@ -342,7 +373,24 @@ void main() {
+             }
+         }
+ 
+-        if (MASK_ENABLE && mask_bits != MASK_OPT_ALL_ZERO && myrow < p.nem1) {
++        if (MASK_ENABLE && REL_N_BUCKET != 0 && myrow < p.nem1) {
++            // all-zero tiles of the base mask need no read; the bias is never zero
++            const uint32_t moff   = m_offset + myrow * KV + j * Bc + lc * FL_CPL;
++            const uint32_t extent = REL_N_BUCKET - 1;
++            // an opaque zero: keeps the two f32 roundings apart, as in rel_bias_mask.comp
++            const uint32_t zero   = REL_N_BUCKET >> 31;
++            const int32_t  qpos   = data_rel_pos[KV + myrow];
++            const float    sk     = data_rel_sink[iq2 + myrow * p.neq2];
++            const uint32_t pbase  = (iq2 + myrow * p.neq2) * REL_N_BUCKET;
++            [[unroll]] for (uint32_t k = 0; k < FL_CPL; ++k) {
++                const float   m = mask_bits == MASK_OPT_ALL_ZERO ? 0.0 : float(data_m[moff + k]);
++                const int32_t d = qpos - data_rel_pos[j * Bc + lc * FL_CPL + k];
++                const uint32_t bucket = (d >= 0 && uint32_t(d) < extent) ? uint32_t(d) : extent;
++                const float bias = uintBitsToFloat(floatBitsToUint(data_rel_proj[pbase + bucket] - sk) ^ zero);
++                const float sum  = uintBitsToFloat(floatBitsToUint(bias + m) ^ zero);
++                s[k] += slope_v * rel_round_f16(sum);
++            }
++        } else if (MASK_ENABLE && mask_bits != MASK_OPT_ALL_ZERO && myrow < p.nem1) {
+             const uint32_t moff = m_offset + myrow * KV + j * Bc + lc * FL_CPL;
+             [[unroll]] for (uint32_t k = 0; k < FL_CPL; ++k) {
+                 s[k] += slope_v * float(data_m[moff + k]);
+@@ -402,10 +450,10 @@ void main() {
+ 
+     float oscale = 1.0;
+     uint32_t o_row_offset;
+-    if (p.k_num > 1) {
+-        o_row_offset = HSV * p.ne1 * (split_k_index + p.k_num * (myrow + p.ne2 * iq3)) / 4 + iq2 * HSV / 4;
++    if (K_NUM > 1) {
++        o_row_offset = HSV * p.ne1 * (split_k_index + K_NUM * (myrow + p.ne2 * iq3)) / 4 + iq2 * HSV / 4;
+         if (myrow < N && lc == 0) {
+-            const uint32_t lm_offset = HSV * p.ne1 * p.k_num * p.ne2 * p.ne3 + p.ne1 * 2 * (split_k_index + p.k_num * (myrow + p.ne2 * iq3));
++            const uint32_t lm_offset = HSV * p.ne1 * K_NUM * p.ne2 * p.ne3 + p.ne1 * 2 * (split_k_index + K_NUM * (myrow + p.ne2 * iq3));
+             data_o[lm_offset + iq2] = D_TYPE(L);
+             data_o[lm_offset + p.ne1 + iq2] = D_TYPE(M);
+         }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/rel_bias_mask.comp b/ggml/src/ggml-vulkan/vulkan-shaders/rel_bias_mask.comp
+index 0788234..3ead37a 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/rel_bias_mask.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/rel_bias_mask.comp
+@@ -28,6 +28,9 @@ layout (push_constant) uniform parameter {
+     uint m_nb0; uint m_nb1;              // mask strides in elements
+     uint s_nb1; uint s_nb2;              // sink strides in elements (SINK only)
+     uint zero;                           // always 0: an optimization fence the compiler cannot fold
++    // != 0: binding 1 holds the positions, [n_kv] cells (INT32_MAX empty) then [n_tokens] tokens, and the
++    // bucket is the distance when in [0, pos_extent), else pos_extent: what llama_kv_cache::set_input_relative_pos writes
++    uint pos_extent;
+ } p;
+ 
+ void main() {
+@@ -37,7 +40,13 @@ void main() {
+         return;
+     }
+ 
+-    const uint  bucket = uint(data_r[kv * p.r_nb0 + t * p.r_nb1]);
++    uint bucket;
++    if (p.pos_extent != 0) {
++        const int d = data_r[p.n_kv + t] - data_r[kv];
++        bucket = (d >= 0 && uint(d) < p.pos_extent) ? uint(d) : p.pos_extent;
++    } else {
++        bucket = uint(data_r[kv * p.r_nb0 + t * p.r_nb1]);
++    }
+     const float m      = float(data_m[kv * p.m_nb0 + t * p.m_nb1]);
+     const uint  row    = bucket * p.t_nb1 + t * p.t_nb2;
+     const uint  plane  = p.n_kv * p.n_tokens;
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index c189463..9e09e76 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1418,6 +1418,10 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
+         attn_ctx->get_base()->set_input_relative_pos(self_rel_pos, ubatch, extent);
+     }
+ 
++    if (self_rel_positions->buffer) {
++        attn_ctx->get_base()->set_input_rel_positions(self_rel_positions, ubatch);
++    }
++
+     // swa tensors may not be allocated if there are no SWA attention layers
+     if (inp_attn->self_k_idxs_swa && inp_attn->self_k_idxs_swa->buffer) {
+         attn_ctx->get_swa()->set_input_k_idxs(inp_attn->self_k_idxs_swa, ubatch);
+@@ -1432,6 +1436,10 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
+         attn_ctx->get_swa()->set_input_relative_pos(self_rel_pos_swa, ubatch, extent_swa);
+     }
+ 
++    if (self_rel_positions_swa->buffer) {
++        attn_ctx->get_swa()->set_input_rel_positions(self_rel_positions_swa, ubatch);
++    }
++
+     const int64_t n_rs = mctx->get_recr()->get_n_rs();
+ 
+     if (inp_rs->s_copy) {
+@@ -1465,6 +1473,7 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
+ 
+     res &= self_rel_pos->ne[0] == attn_ctx->get_base()->get_n_kv();
+     res &= self_rel_pos->ne[1] == params.ubatch.n_tokens;
++    res &= self_rel_positions->ne[0] == attn_ctx->get_base()->get_n_kv() + params.ubatch.n_tokens;
+ 
+     // swa tensors may not be allocated if there are no SWA attention layers
+     if (inp_attn->self_k_idxs_swa && inp_attn->self_k_idxs_swa->buffer) {
+@@ -1475,6 +1484,7 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
+ 
+     res &= self_rel_pos_swa->ne[0] == attn_ctx->get_swa()->get_n_kv();
+     res &= self_rel_pos_swa->ne[1] == params.ubatch.n_tokens;
++    res &= self_rel_positions_swa->ne[0] == attn_ctx->get_swa()->get_n_kv() + params.ubatch.n_tokens;
+ 
+     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
+ 
+@@ -4389,6 +4399,14 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
+     ggml_set_input(inp->self_rel_pos_swa);
+     ggml_set_name(inp->self_rel_pos_swa, "attn_inp_rel_pos_swa");
+ 
++    inp->self_rel_positions = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, attn_ctx->get_base()->get_n_kv() + ubatch.n_tokens);
++    ggml_set_input(inp->self_rel_positions);
++    ggml_set_name(inp->self_rel_positions, "attn_inp_rel_positions");
++
++    inp->self_rel_positions_swa = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, attn_ctx->get_swa()->get_n_kv() + ubatch.n_tokens);
++    ggml_set_input(inp->self_rel_positions_swa);
++    ggml_set_name(inp->self_rel_positions_swa, "attn_inp_rel_positions_swa");
++
+     return (llm_graph_input_mem_hybrid_iswa_rel *) res->add_input(std::move(inp));
+ }
+ 
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 116b713..426a972 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -807,6 +807,11 @@ public:
+     ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_batch]
+     ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_batch]
+ 
++    // the positions behind those distances: the cells, then the ubatch tokens. Only extra sources of
++    // the flash attention, for a backend that computes the bias there (see build_attn)
++    ggml_tensor * self_rel_positions     = nullptr; // I32 [n_kv     + n_batch]
++    ggml_tensor * self_rel_positions_swa = nullptr; // I32 [n_kv_swa + n_batch]
++
+     const uint32_t extent;
+     const uint32_t extent_swa;
+ 
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index fbe422a..3500525 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -2021,6 +2021,22 @@ void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatc
+     ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
+ }
+ 
++void llama_kv_cache::set_input_rel_positions(ggml_tensor * dst, const llama_ubatch * ubatch) const {
++    GGML_ASSERT(dst->type == GGML_TYPE_I32);
++    const int64_t n_kv = dst->ne[0] - ubatch->n_tokens;
++    GGML_ASSERT(n_kv >= 0);
++    const auto & cells = v_cells.at(seq_to_stream.at(ubatch->seq_id[0][0]));
++    std::vector<int32_t> data(dst->ne[0]);
++    for (int64_t j = 0; j < n_kv; ++j) {
++        data[j] = cells.is_empty(j) ? INT32_MAX : cells.pos_get(j);
++    }
++    // the cells of the first token's stream: valid when the mask has one stream (a backend checks it)
++    for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
++        data[n_kv + i] = ubatch->pos[i];
++    }
++    ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
++}
++
+ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
+     const uint32_t n_tokens = ubatch.n_tokens;
+ 
+@@ -3128,6 +3144,10 @@ void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const lla
+     kv->set_input_relative_pos(dst, ubatch, extent);
+ }
+ 
++void llama_kv_cache_context::set_input_rel_positions(ggml_tensor * dst, const llama_ubatch * ubatch) const {
++    kv->set_input_rel_positions(dst, ubatch);
++}
++
+ void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
+     kv->get_prev_tokens(ubatch, n, res);
+ }
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index 1b40f6f..d08ec51 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -250,6 +250,8 @@ public:
+     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
+     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
++    // the cell positions (INT32_MAX for an empty cell) and then the ubatch positions, see set_input_relative_pos
++    void set_input_rel_positions(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+ 
+     // true if llama_kv_cell_ext holds information that has to survive a state save/restore
+     bool has_cell_ext() const;
+@@ -455,6 +457,8 @@ public:
+     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
+     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
++    // the cell positions (INT32_MAX for an empty cell) and then the ubatch positions, see set_input_relative_pos
++    void set_input_rel_positions(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+ 
+     // see llama_kv_cache::get_prev_tokens()
+     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index cf68a93..d725e58 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -433,9 +433,11 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+ 
+         // project r on the bias table first, then gather by distance: only the gathered bias is n_kv x n_tokens x n_head
+         ggml_tensor * table = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
++        ggml_tensor * proj  = table;
++        ggml_tensor * sink3 = ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens);
+ 
+         // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
+-        table = ggml_sub(ctx0, table, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
++        table = ggml_sub(ctx0, table, sink3);
+         table = ggml_cont(ctx0, ggml_permute(ctx0, table, 1, 0, 2, 3));
+ 
+         ggml_tensor * kq_b = ggml_get_rows(ctx0, table, rel_pos);
+@@ -449,6 +451,25 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+                 nullptr, nullptr, nullptr,
+                 Qcur, Kcur, Vcur, kq_b, sinks, 1.0f/sqrtf(n_embd_head), il);
+ 
++        // the sources of the per-head mask as extra flash attention sources: a backend can compute the bias
++        // there instead of reading the n_kv x n_tokens x n_head mask, and they stay alive until then.
++        // src[6] proj [n_bucket, n_head, n_tokens], src[7] sink [1, n_head, n_tokens], src[8] base mask,
++        // src[9] positions (cells, then tokens). src[5] stays free: it holds the K/V row lists of ggml_flash_attn_ext_rows
++        if (cparams.flash_attn) {
++            ggml_tensor * fa = cur;
++            for (int d = 0; d < 8 && fa && fa->op != GGML_OP_FLASH_ATTN_EXT; ++d) {
++                fa = fa->src[0];
++            }
++            if (fa && fa->op == GGML_OP_FLASH_ATTN_EXT && fa->src[5] == nullptr && fa->src[6] == nullptr) {
++                ggml_tensor * positions = is_swa ? inp->self_rel_positions_swa : inp->self_rel_positions;
++                fa->src[6] = proj;
++                fa->src[7] = sink3;
++                fa->src[8] = (is_swa ? attn->self_attn_mask_swa.raw : attn->self_attn_mask.raw);
++                fa->src[9] = positions;
++                ggml_build_forward_expand(gf, positions);
++            }
++        }
++
+         cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inputs[0])));
+         cur = convolve(build_lora_mm(layer.wo, cur), layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa);
+         cb(cur, "attn_out", il);
+-- 
+2.56.1
+

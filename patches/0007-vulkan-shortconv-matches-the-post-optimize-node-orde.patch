@@ -1,0 +1,173 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Rub=C3=A9n=20Fern=C3=A1ndez?= <129730697+enruben@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 15:54:31 +0100
+Subject: [PATCH 07/25] vulkan: shortconv matches the post-optimize node order
+ and keeps the dot separate from the residual add
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../ggml-vulkan/ggml-vulkan-push-constants.h  |  1 +
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      | 13 ++---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 47 ++++++++++++-------
+ .../ggml-vulkan/vulkan-shaders/shortconv.comp |  7 ++-
+ 4 files changed, 41 insertions(+), 27 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index f6a176e..59d7778 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -718,6 +718,7 @@ struct vk_op_shortconv_push_constants {
+     uint32_t x_nb0; uint32_t x_nb1;
+     uint32_t n_c;   uint32_t n_t;
+     float scale;
++    uint32_t zero;
+ };
+ 
+ struct vk_op_control_tail_push_constants {
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 0608f9f..6c92474 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -602,18 +602,13 @@ static constexpr std::initializer_list<ggml_op> clip_rows_scaled_pattern { GGML_
+                                                                            GGML_OP_FILL, GGML_OP_DIV, GGML_OP_CLAMP, GGML_OP_MUL };
+ 
+ // (cur + ssm_conv(concat(past, cur^T))) * s with the conv state store: the inkling2 short convolution
++// graph order: the second view is the state cell the copy writes to
++static constexpr std::initializer_list<ggml_op> shortconv_graph_pattern { GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY, GGML_OP_SSM_CONV,
++                                                                          GGML_OP_RESHAPE, GGML_OP_ADD, GGML_OP_SCALE };
++// after graph_optimize the state cell view usually runs earlier, with the other views
+ static constexpr std::initializer_list<ggml_op> shortconv_pattern { GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_CPY, GGML_OP_SSM_CONV,
+                                                                     GGML_OP_RESHAPE, GGML_OP_ADD, GGML_OP_SCALE };
+ 
+-static constexpr std::initializer_list<std::array<int, 3>> shortconv_edges {
+-    { 1, 0, 0 }, // view->src[0]     == concat
+-    { 2, 0, 1 }, // cpy->src[0]      == view
+-    { 3, 0, 0 }, // ssm_conv->src[0] == concat
+-    { 4, 0, 3 }, // reshape->src[0]  == ssm_conv
+-    { 5, 1, 4 }, // add->src[1]      == reshape
+-    { 6, 0, 5 }, // scale->src[0]    == add
+-};
+-
+ // (cur - tanh(f)*cur) + tanh(g)*msg: the inkling2 loop control tail
+ static constexpr std::initializer_list<ggml_op> control_tail_pattern { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
+ 
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index dd16f8d..fb4ddb7 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -13035,12 +13035,18 @@ void ggml_vk_col2im_1d(ggml_backend_vk_context * ctx, vk_context& subctx, const
+     ggml_vk_op_f32(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_COL2IM_1D, std::move(p));
+ }
+ 
++// 1 when the state cell view sits inside the pattern (graph order), 0 when graph_optimize moved it earlier
++static int ggml_vk_shortconv_cell_offset(const struct ggml_cgraph * cgraph, int node_idx) {
++    return node_idx + 2 < cgraph->n_nodes && cgraph->nodes[node_idx + 2]->op == GGML_OP_VIEW ? 1 : 0;
++}
++
+ void ggml_vk_shortconv_dispatch_fused(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cgraph * cgraph, int node_idx) {
++    const int o = ggml_vk_shortconv_cell_offset(cgraph, node_idx);
+     const ggml_tensor * concat = cgraph->nodes[node_idx];
+-    const ggml_tensor * cpy    = cgraph->nodes[node_idx + 2];
+-    const ggml_tensor * conv   = cgraph->nodes[node_idx + 3];
+-    const ggml_tensor * add    = cgraph->nodes[node_idx + 5];
+-    ggml_tensor *       dst    = cgraph->nodes[node_idx + 6];
++    const ggml_tensor * cpy    = cgraph->nodes[node_idx + o + 2];
++    const ggml_tensor * conv   = cgraph->nodes[node_idx + o + 3];
++    const ggml_tensor * add    = cgraph->nodes[node_idx + o + 5];
++    ggml_tensor *       dst    = cgraph->nodes[node_idx + o + 6];
+ 
+     const ggml_tensor * past = concat->src[0];
+     const ggml_tensor * xt   = concat->src[1];
+@@ -15372,16 +15378,25 @@ bool ggml_vk_can_fuse_rms_norm_set_rows(ggml_backend_vk_context * ctx, const str
+ bool ggml_vk_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b, bool elementwise);
+ 
+ bool ggml_vk_can_fuse_shortconv(const struct ggml_cgraph * cgraph, int node_idx) {
+-    if (!ggml_can_fuse_subgraph(cgraph, node_idx, shortconv_pattern, { node_idx + 2, node_idx + 6 }) ||
+-        !ggml_check_edges(cgraph, node_idx, shortconv_edges)) {
++    const int o = ggml_vk_shortconv_cell_offset(cgraph, node_idx);
++    // the copy into the state cell (and the cell view) are outputs: they write the recurrent state
++    if (o == 0 && !ggml_can_fuse_subgraph(cgraph, node_idx, shortconv_pattern, { node_idx + 2, node_idx + 6 })) {
++        return false;
++    }
++    if (o == 1 && !ggml_can_fuse_subgraph(cgraph, node_idx, shortconv_graph_pattern, { node_idx + 2, node_idx + 3, node_idx + 7 })) {
+         return false;
+     }
+     const ggml_tensor * concat = cgraph->nodes[node_idx];
+     const ggml_tensor * view   = cgraph->nodes[node_idx + 1];
+-    const ggml_tensor * cpy    = cgraph->nodes[node_idx + 2];
+-    const ggml_tensor * conv   = cgraph->nodes[node_idx + 3];
+-    const ggml_tensor * add    = cgraph->nodes[node_idx + 4 + 1];
+-    const ggml_tensor * scale  = cgraph->nodes[node_idx + 6];
++    const ggml_tensor * cpy    = cgraph->nodes[node_idx + o + 2];
++    const ggml_tensor * conv   = cgraph->nodes[node_idx + o + 3];
++    const ggml_tensor * rshp   = cgraph->nodes[node_idx + o + 4];
++    const ggml_tensor * add    = cgraph->nodes[node_idx + o + 5];
++    const ggml_tensor * scale  = cgraph->nodes[node_idx + o + 6];
++    if (view->src[0] != concat || cpy->src[0] != view || conv->src[0] != concat || rshp->src[0] != conv ||
++        add->src[1] != rshp || scale->src[0] != add || (o == 1 && cpy->src[1] != cgraph->nodes[node_idx + 2])) {
++        return false;
++    }
+     const ggml_tensor * past   = concat->src[0];
+     const ggml_tensor * xt     = concat->src[1];
+     const ggml_tensor * w      = conv->src[1];
+@@ -15862,7 +15877,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 // a row reduction: the output must not alias any input
+                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+             } else if (ggml_vk_can_fuse_shortconv(cgraph, i)) {
+-                ctx->num_additional_fused_ops = shortconv_pattern.size() - 1;
++                ctx->num_additional_fused_ops = shortconv_pattern.size() - 1 + ggml_vk_shortconv_cell_offset(cgraph, i);
+                 ctx->fused_shortconv = true;
+                 fusion_string = "SHORTCONV";
+                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+@@ -16385,9 +16400,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+             keep_pattern(clip_rows_scaled_pattern);
+             continue;
+         }
+-        if (match_pattern(shortconv_pattern, first_unused)) {
+-            add_pattern_alloc_deps(shortconv_pattern, first_unused + (int) shortconv_pattern.size() - 1);
+-            keep_pattern(shortconv_pattern);
++        if (match_pattern(shortconv_graph_pattern, first_unused)) {
++            add_pattern_alloc_deps(shortconv_graph_pattern, first_unused + (int) shortconv_graph_pattern.size() - 1);
++            keep_pattern(shortconv_graph_pattern);
+             continue;
+         }
+         if (match_pattern(control_tail_pattern, first_unused)) {
+@@ -16438,8 +16453,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+                 return false;
+             };
+             auto const &in_shortconv_pattern = [&](int n) -> bool {
+-                for (int o = 0; o < (int) shortconv_pattern.size(); ++o) {
+-                    if (n - o >= 0 && match_pattern(shortconv_pattern, n - o)) {
++                for (int o = 0; o < (int) shortconv_graph_pattern.size(); ++o) {
++                    if (n - o >= 0 && match_pattern(shortconv_graph_pattern, n - o)) {
+                         return true;
+                     }
+                 }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/shortconv.comp b/ggml/src/ggml-vulkan/vulkan-shaders/shortconv.comp
+index 9dbcbcd..6c9435a 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/shortconv.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/shortconv.comp
+@@ -19,6 +19,7 @@ layout (push_constant) uniform parameter {
+     uint x_nb0; uint x_nb1;
+     uint n_c;   uint n_t;
+     float scale;
++    uint zero;  // always 0: an optimization fence the compiler cannot fold
+ } p;
+ 
+ float x_at(uint j, uint c) {
+@@ -35,8 +36,10 @@ void main() {
+     const float sum = dot(vec4(x_at(t, c), x_at(t + 1, c), x_at(t + 2, c), x_at(t + 3, c)),
+                           vec4(data_w[c * 4], data_w[c * 4 + 1], data_w[c * 4 + 2], data_w[c * 4 + 3]));
+ 
+-    // no precise: it would propagate into the dot() and change how it lowers; an add and a multiply cannot contract
+-    data_d[t * p.n_c + c] = (data_r[t * p.n_c + c] + sum) * p.scale;
++    // the unfused SSM_CONV stores the dot() before the ADD reads it: keep the compiler from merging the two.
++    // precise would also work on the add, but it propagates into the dot() and changes how it lowers.
++    const float conv = uintBitsToFloat(floatBitsToUint(sum) ^ p.zero);
++    data_d[t * p.n_c + c] = (data_r[t * p.n_c + c] + conv) * p.scale;
+ 
+     // the last token keeps the newest 3 inputs of its channel
+     if (t == p.n_t - 1) {
+-- 
+2.56.1
+

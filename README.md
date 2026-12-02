@@ -1,0 +1,122 @@
+# inkling-vulkan-880m
+
+Faster local inference of **Inkling 2 Mini** on an **AMD Radeon 880M** iGPU (Strix Point) with llama.cpp's Vulkan backend.
+Nothing is quantized further and no weight changes value. Each fused kernel is bit-identical to the unfused path it
+replaces, and each step was greedy-identical to the previous one. Compared with upstream, an early graph reordering
+changes logprobs by up to ~0.2, which is the same size as switching upstream's own fusions on or off
+(details in [`docs/HISTORY.md`](docs/HISTORY.md)).
+
+It has three parts:
+
+1. **A llama.cpp patch series** (`patches/`, 25 commits on top of upstream `8d60873`). It adds fused Vulkan kernels
+   for the Inkling 2 graph, a faster NVFP4 decode GEMV and GPU-side sampling.
+2. **A lossless model conversion** (`tools/gguf_bf16_exact.py`). Some F32 weights in the Unsloth GGUF are exact in
+   BF16, so storing them as BF16 halves their bytes without changing a single value.
+3. **A system recipe** for Strix Point laptops (`docs/SYSTEM.md`): power limits, EC mode, and the DDR5 thermal throttle
+   that decides sustained speed.
+
+The full record of what worked and what did not is in [`docs/HISTORY.md`](docs/HISTORY.md).
+
+## Results
+
+Same laptop, same session, same model (Unsloth `Inkling-2-Mini-UD-Q4_K_XL`), single user, llama-server with 64K context.
+Upstream is llama.cpp at the base commit `8d60873` without patches (original GGUF, CPU sampling). "This repo" is the
+build that `install.sh` produces (patches + bf16x + GPU sampling). Runs alternated upstream / this repo / upstream /
+this repo; each value is the mean of the two runs (48K: one run each).
+
+| | Upstream llama.cpp Vulkan | This repo | Change |
+|---|---:|---:|---:|
+| Decode, short context | 14.25 tok/s | **18.11 tok/s** | +27 % |
+| Prefill, 16K prompt | 139.7 tok/s | **302.3 tok/s** | +116 % |
+| Decode at 16K context | 12.22 tok/s | **15.53 tok/s** | +27 % |
+| Prefill, 48K prompt | 94.9 tok/s | **263.8 tok/s** | +178 % |
+| Decode at 48K context | 8.2 tok/s | **12.78 tok/s** | +56 % ¹ |
+| Needle retrieval at 16K / 48K | 3/3, 3/3 | 3/3, 3/3 | |
+| Memory after the 48K run | 29.81 GiB | 30.24 GiB | +0.4 GiB |
+
+¹ The upstream 48K run ended with the RAM at 79 °C (this repo: 77.75 °C), so part of that gap may be thermal.
+
+- Decode reaches about 93 % of the memory-bandwidth ceiling (19.4 tok/s at 82 GB/s usable).
+- Measured 2026-12-01/02. Machine: Ryzen AI 9 365, Radeon 880M (12 CU), 2×32 GB DDR5-5600 SO-DIMM, Fedora 44, Mesa RADV.
+  Power profile `performance`, EC turbo mode, on AC, lid open, no browser running, RAM ≤ 55 °C before every run.
+- Bench: short decode is the median of 6 × 256 tokens; prefill and decode at 16K/48K use one cold prompt with three
+  hidden codes to retrieve.
+
+**Sustained speed depends on RAM temperature.** Under long decode the DDR5 modules reach ~78–80 °C, and the memory can
+enter a throttled state (reads capped near 38 GB/s, decode near 9 tok/s). See [`docs/SYSTEM.md`](docs/SYSTEM.md).
+
+## Install
+
+Requirements: Linux, a Vulkan driver (Mesa RADV), `git cmake g++ glslc python3 (with venv) curl`, about 45 GB of free disk
+and 32 GB+ of RAM (64 GB recommended for 64K context).
+
+```bash
+git clone https://github.com/enruben/inkling-vulkan-880m
+cd inkling-vulkan-880m
+./install.sh        # clones llama.cpp at the base commit, applies the patches, builds, downloads and converts the model
+./serve.sh          # OpenAI-compatible server at http://127.0.0.1:8080/v1, model "inkling-2-mini"
+```
+
+Options (environment variables):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `LLAMA_DIR` | `./llama.cpp` | where to clone and build llama.cpp |
+| `MODEL_DIR` | `./models` | where to put the model files |
+| `SKIP_MODEL=1` | off | build only |
+| `KEEP_ORIGINAL=0` | keep | delete the original GGUF after conversion |
+| `CTX`, `HOST`, `PORT` | `65536`, `127.0.0.1`, `8080` | server settings (`serve.sh`) |
+| `MMPROJ=` | `mmproj-F32.gguf` | set empty to start without the vision projector |
+| `BACKEND_SAMPLING=0` | on | sample on the CPU (needed for `--spec-type`) |
+
+### Before you run: power and RAM temperature
+
+The patches give the speed-up on any power setting, but the absolute numbers above need the laptop in its fastest mode.
+Details, commands and how to revert each one are in [`docs/SYSTEM.md`](docs/SYSTEM.md).
+
+- **Power profile `performance`** (`powerprofilesctl set performance`, or `/sys/firmware/acpi/platform_profile`).
+- **Embedded-controller turbo mode.** On this laptop (QC71-family EC) the turbo mode raised the SoC power budget from
+  ~28 W to ~38–40 W and was the biggest single system change. Other laptops have their own vendor tool or key.
+- **On AC power, lid open**, with nothing else using the GPU (browsers included).
+
+> [!WARNING]
+> **Watch the RAM temperature.** Decode reads ~60 GB/s from the DDR5 SO-DIMMs, and in this laptop they go from 55 °C to
+> ~75 °C in under two minutes. Near 78–80 °C the memory can throttle to a flat ~38 GB/s and decode drops to ~9 tok/s.
+> In long sessions the modules reached 88 °C (the sensor's critical limit is 85 °C). Check them with
+> `for h in /sys/class/hwmon/hwmon*; do [ "$(cat $h/name)" = spd5118 ] && echo $(( $(cat $h/temp1_input) / 1000 )) °C; done`,
+> improve airflow, and see
+> [`docs/SYSTEM.md` §4](docs/SYSTEM.md#4-ram-thermals-and-the-memory-slow-mode) for a simple guard script.
+
+`serve.sh` uses the recommended sampling for Inkling 2 (temperature 1.0, no top-k/top-p/min-p truncation) and
+`--backend-sampling` (sampling on the GPU, +2–3 % decode). Extra arguments go to `llama-server`.
+
+## What the patches do
+
+All fused kernels are checked against the unfused path bit for bit (90 unit cases), and each step was checked for
+greedy-identical output against the previous step.
+
+| Area | Change |
+|---|---|
+| Graph | share the normalized block stack across `mix()`; read the depth stack through a view instead of a concat |
+| Fused kernels | row clip, loop control tail, short convolution (static and dynamic taps), relative position bias mask + sink, MoE `situ` activation, MoE expert reduction, `mix()` of one token in one dispatch |
+| Matmul | small-K f32 matmul with the same summation order as `mul_mat_vec`; NVFP4 per-expert scale inside `MUL_MAT_ID`; NVFP4 decode GEMV without shared tables or branches |
+| Attention | relative bias computed inside the coopmat1 flash attention |
+| Scheduling | `graph_optimize` keeps fusable sequences together |
+| Sampling | GPU sampling chain, also with tools; two-level `dist` sampling |
+
+Upstreaming: the patches are specific to the Inkling 2 architecture and to Vulkan. They are published as a series
+so they can be reviewed or ported one by one.
+
+## Known limits
+
+- Tested only on the Radeon 880M. Other RDNA 3.5 iGPUs (890M, Strix Halo) should work but are not measured.
+- Speculative decoding crashes with `--backend-sampling` (assert in `common_sampler_clone`).
+- **Experimental:** n-gram speculation speeds up copy-heavy agent output: rewriting a file 2.7× (46 vs 17 tok/s),
+  edit tool calls +58 %, with a ~3–5 % loss on plain prose. Try `BACKEND_SAMPLING=0 ./serve.sh --spec-type ngram-mod`. Not the default yet: one greedy difference is unexplained. Numbers in
+  [`docs/HISTORY.md`](docs/HISTORY.md#update-2026-12-01-n-gram-speculation-works-for-copy-heavy-output).
+- The patch series targets upstream commit `8d60873`. Newer upstream versions may need a rebase.
+
+## License
+
+MIT, like llama.cpp. The model is not included: `install.sh` downloads it from
+[unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) (Apache-2.0).

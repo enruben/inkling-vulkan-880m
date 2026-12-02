@@ -1,0 +1,354 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Rub=C3=A9n=20Fern=C3=A1ndez?= <129730697+enruben@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 23:40:49 +0100
+Subject: [PATCH 11/25] vulkan: fuse the inkling2 relative position bias mask
+ (rel_bias_mask)
+
+GET_ROWS of the per-head bias by distance bucket, its permute and cont, the add of the
+cast mask and the cast to f16 become one kernel that writes the f16 mask directly.
+The unfused chain writes three n_kv x n_tokens x n_head f32 tensors per attention layer.
+Bit-exact with the unfused ops.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../ggml-vulkan/ggml-vulkan-push-constants.h  |   8 ++
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |  16 +++
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 127 +++++++++++++++++-
+ .../vulkan-shaders/rel_bias_mask.comp         |  44 ++++++
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |   1 +
+ 5 files changed, 193 insertions(+), 3 deletions(-)
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/rel_bias_mask.comp
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index ab38cb9..12d0395 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -730,6 +730,14 @@ struct vk_op_mul_mat_smallk_push_constants {
+     uint32_t d_nb1; uint32_t d_nb2; uint32_t d_nb3;
+ };
+ 
++struct vk_op_rel_bias_mask_push_constants {
++    uint32_t n_kv; uint32_t n_tokens; uint32_t n_head;
++    uint32_t t_nb0; uint32_t t_nb1; uint32_t t_nb2;
++    uint32_t r_nb0; uint32_t r_nb1;
++    uint32_t m_nb0; uint32_t m_nb1;
++    uint32_t zero;
++};
++
+ struct vk_op_control_tail_push_constants {
+     uint32_t ne;
+ };
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 441cf5c..780280c 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -612,6 +612,20 @@ static constexpr std::initializer_list<ggml_op> shortconv_pattern { GGML_OP_CONC
+ // (cur - tanh(f)*cur) + tanh(g)*msg: the inkling2 loop control tail
+ static constexpr std::initializer_list<ggml_op> control_tail_pattern { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
+ 
++// inkling2 per-head mask with a relative position bias: cast(mask) f16->f32, GET_ROWS (bias by distance bucket),
++// RESHAPE, PERMUTE, CONT, ADD, cast f16. graph_optimize emits the seven nodes in this order.
++static constexpr std::initializer_list<ggml_op> rel_bias_mask_pattern { GGML_OP_CPY, GGML_OP_GET_ROWS, GGML_OP_RESHAPE, GGML_OP_PERMUTE,
++                                                                        GGML_OP_CONT, GGML_OP_ADD, GGML_OP_CPY };
++
++static constexpr std::initializer_list<std::array<int, 3>> rel_bias_mask_edges {
++    { 2, 0, 1 }, // reshape->src[0] == get_rows
++    { 3, 0, 2 }, // permute->src[0] == reshape
++    { 4, 0, 3 }, // cont->src[0]    == permute
++    { 5, 0, 4 }, // add->src[0]     == cont (kq_b)
++    { 5, 1, 0 }, // add->src[1]     == mask cast
++    { 6, 0, 5 }, // cpy->src[0]     == add
++};
++
+ static constexpr std::initializer_list<std::array<int, 3>> control_tail_edges {
+     { 1, 0, 0 }, // mul->src[0] == tanh (forget)
+     { 2, 1, 1 }, // sub->src[1] == mul
+@@ -1027,6 +1041,7 @@ struct vk_device_struct {
+     vk_pipeline pipeline_sum_rows_f32;
+     vk_pipeline pipeline_clip_rows_f32;
+     vk_pipeline pipeline_control_tail_f32;
++    vk_pipeline pipeline_rel_bias_mask;
+     vk_pipeline pipeline_mul_mat_smallk_f32;
+     vk_pipeline pipeline_shortconv_f32;
+     vk_pipeline pipeline_cross_entropy_loss_f32, pipeline_cross_entropy_loss_f32_wg512;
+@@ -1422,6 +1437,7 @@ struct ggml_backend_vk_context {
+     bool fused_hc_post_gate {};
+     bool fused_clip_rows {};
+     bool fused_control_tail {};
++    bool fused_rel_bias_mask {};
+     bool fused_shortconv {};
+     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
+ 
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index bb5e50e..24e6eb5 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4025,6 +4025,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     ggml_vk_create_pipeline(device, device->pipeline_sum_rows_f32, "sum_rows_f32", sum_rows_f32_len, sum_rows_f32_data, "main", 2, sizeof(vk_op_sum_rows_push_constants), {1, 1, 1}, { device->subgroup_size }, 1, true);
+     ggml_vk_create_pipeline(device, device->pipeline_shortconv_f32, "shortconv_f32", shortconv_f32_len, shortconv_f32_data, "main", 6, sizeof(vk_op_shortconv_push_constants), {256, 1, 1}, {}, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_control_tail_f32, "control_tail_f32", control_tail_f32_len, control_tail_f32_data, "main", 5, sizeof(vk_op_control_tail_push_constants), {256, 1, 1}, {}, 1);
++    if (device->fp16) {
++        ggml_vk_create_pipeline(device, device->pipeline_rel_bias_mask, "rel_bias_mask_f16", rel_bias_mask_f16_len, rel_bias_mask_f16_data, "main", 4, sizeof(vk_op_rel_bias_mask_push_constants), {256, 1, 1}, {}, 1);
++    }
+     ggml_vk_create_pipeline(device, device->pipeline_mul_mat_smallk_f32, "mul_mat_smallk_f32", mul_mat_smallk_f32_len, mul_mat_smallk_f32_data, "main", 3, sizeof(vk_op_mul_mat_smallk_push_constants), {64, 1, 1}, {}, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_clip_rows_f32, "clip_rows_f32", clip_rows_f32_len, clip_rows_f32_data, "main", 3, sizeof(vk_op_clip_rows_push_constants), {1, 1, 1}, { device->subgroup_size }, 1, true);
+     ggml_vk_create_pipeline(device, device->pipeline_cross_entropy_loss_f32, "cross_entropy_loss_f32", cross_entropy_loss_f32_len, cross_entropy_loss_f32_data, "main", 3, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
+@@ -13101,6 +13104,34 @@ void ggml_vk_shortconv_dispatch_fused(ggml_backend_vk_context * ctx, vk_context&
+         pc, { pc.n_c, pc.n_t, 1 });
+ }
+ 
++void ggml_vk_rel_bias_mask_dispatch_fused(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cgraph * cgraph, int node_idx) {
++    const ggml_tensor * cast     = cgraph->nodes[node_idx];
++    const ggml_tensor * get_rows = cgraph->nodes[node_idx + 1];
++    ggml_tensor *       dst      = cgraph->nodes[node_idx + 6];
++    const ggml_tensor * table    = get_rows->src[0];
++    const ggml_tensor * rel_pos  = get_rows->src[1];
++    const ggml_tensor * mask     = cast->src[0];
++
++    vk_pipeline pipeline = ctx->device->pipeline_rel_bias_mask;
++    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++
++    vk_op_rel_bias_mask_push_constants pc{};
++    pc.n_kv     = (uint32_t) dst->ne[0];
++    pc.n_tokens = (uint32_t) dst->ne[1];
++    pc.n_head   = (uint32_t) dst->ne[2];
++    pc.t_nb0 = (uint32_t) (table->nb[0] / sizeof(float));
++    pc.t_nb1 = (uint32_t) (table->nb[1] / sizeof(float));
++    pc.t_nb2 = (uint32_t) (table->nb[2] / sizeof(float));
++    pc.r_nb0 = (uint32_t) (rel_pos->nb[0] / sizeof(int32_t));
++    pc.r_nb1 = (uint32_t) (rel_pos->nb[1] / sizeof(int32_t));
++    pc.m_nb0 = (uint32_t) (mask->nb[0] / sizeof(ggml_fp16_t));
++    pc.m_nb1 = (uint32_t) (mask->nb[1] / sizeof(ggml_fp16_t));
++    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
++        { ggml_vk_tensor_subbuffer(ctx, table), ggml_vk_tensor_subbuffer(ctx, rel_pos),
++          ggml_vk_tensor_subbuffer(ctx, mask), ggml_vk_tensor_subbuffer(ctx, dst) },
++        pc, { pc.n_kv, pc.n_tokens, 1 });
++}
++
+ void ggml_vk_control_tail_dispatch_fused(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cgraph * cgraph, int node_idx) {
+     const ggml_tensor * tanh_f = cgraph->nodes[node_idx];
+     const ggml_tensor * mul_f  = cgraph->nodes[node_idx + 1];
+@@ -13784,6 +13815,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+     case GGML_OP_CPY:
+     case GGML_OP_CONT:
+     case GGML_OP_DUP:
++        if (ctx->fused_rel_bias_mask) {
++            ggml_vk_rel_bias_mask_dispatch_fused(ctx, compute_ctx, cgraph, node_idx);
++            break;
++        }
+         ggml_vk_cpy(ctx, compute_ctx, src0, node);
+ 
+         break;
+@@ -15471,6 +15506,54 @@ bool ggml_vk_can_fuse_shortconv(const struct ggml_cgraph * cgraph, int node_idx)
+     return true;
+ }
+ 
++bool ggml_vk_can_fuse_rel_bias_mask(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
++    if (!ctx->device->pipeline_rel_bias_mask ||
++        !ggml_can_fuse_subgraph(cgraph, node_idx, rel_bias_mask_pattern, { node_idx, node_idx + 6 }) ||
++        !ggml_check_edges(cgraph, node_idx, rel_bias_mask_edges)) {
++        return false;
++    }
++    const ggml_tensor * cast     = cgraph->nodes[node_idx];
++    // the cast is listed as an output above because a cast is its own src[1], which counts as a use:
++    // the fused kernel does not write it, so the add must be its only other consumer
++    if ((cast->flags & GGML_TENSOR_FLAG_OUTPUT) ||
++        ggml_node_get_use_count(cgraph, node_idx) != 1 + (cast->src[1] == cast ? 1 : 0)) {
++        return false;
++    }
++    const ggml_tensor * get_rows = cgraph->nodes[node_idx + 1];
++    const ggml_tensor * permute  = cgraph->nodes[node_idx + 3];
++    const ggml_tensor * dst      = cgraph->nodes[node_idx + 6];
++    const ggml_tensor * table    = get_rows->src[0];
++    const ggml_tensor * rel_pos  = get_rows->src[1];
++    const ggml_tensor * mask     = cast->src[0];
++    if (mask->type != GGML_TYPE_F16 || cast->type != GGML_TYPE_F32 || table->type != GGML_TYPE_F32 ||
++        rel_pos->type != GGML_TYPE_I32 || get_rows->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F16) {
++        return false;
++    }
++    // table [n_head, n_bucket, n_tokens], rel_pos [n_kv, n_tokens], one stream
++    const int64_t n_head = table->ne[0], n_tokens = table->ne[2], n_kv = rel_pos->ne[0];
++    if (table->ne[3] != 1 || rel_pos->ne[1] != n_tokens || rel_pos->ne[2] != 1 || rel_pos->ne[3] != 1 ||
++        !ggml_are_same_shape(cast, mask) || cast->ne[0] != n_kv || cast->ne[1] != n_tokens || cast->ne[2] != 1 || cast->ne[3] != 1) {
++        return false;
++    }
++    // the permute must be the [n_kv, n_tokens, n_head] view of the gathered rows
++    if (permute->ne[0] != n_kv || permute->ne[1] != n_tokens || permute->ne[2] != n_head || permute->ne[3] != 1 ||
++        permute->nb[0] != get_rows->nb[1] || permute->nb[1] != get_rows->nb[2] || permute->nb[2] != get_rows->nb[0]) {
++        return false;
++    }
++    if (!ggml_is_contiguous(dst) || dst->ne[0] != n_kv || dst->ne[1] != n_tokens || dst->ne[2] != n_head || dst->ne[3] != 1) {
++        return false;
++    }
++    if ((uint64_t) n_kv * n_tokens * n_head > UINT32_MAX || n_tokens > 65535) {
++        return false;
++    }
++    // the output must not alias an input the threads still read
++    if (ggml_vk_tensors_overlap(dst, table, false) || ggml_vk_tensors_overlap(dst, rel_pos, false) ||
++        ggml_vk_tensors_overlap(dst, mask, false)) {
++        return false;
++    }
++    return true;
++}
++
+ bool ggml_vk_can_fuse_control_tail(const struct ggml_cgraph * cgraph, int node_idx) {
+     if (!ggml_can_fuse_subgraph(cgraph, node_idx, control_tail_pattern, { node_idx + 5 }) ||
+         !ggml_check_edges(cgraph, node_idx, control_tail_edges)) {
+@@ -15896,6 +15979,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         ctx->fused_hc_post_gate = false;
+         ctx->fused_clip_rows = false;
+         ctx->fused_control_tail = false;
++        ctx->fused_rel_bias_mask = false;
+         ctx->fused_shortconv = false;
+         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
+         const char *fusion_string {};
+@@ -15916,6 +16000,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 ctx->fused_shortconv = true;
+                 fusion_string = "SHORTCONV";
+                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
++            } else if (ggml_vk_can_fuse_rel_bias_mask(ctx, cgraph, i)) {
++                ctx->num_additional_fused_ops = rel_bias_mask_pattern.size() - 1;
++                ctx->fused_rel_bias_mask = true;
++                fusion_string = "REL_BIAS_MASK";
++                // a gather: the output must not alias any input
++                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+             } else if (ggml_vk_can_fuse_control_tail(cgraph, i)) {
+                 ctx->num_additional_fused_ops = control_tail_pattern.size() - 1;
+                 ctx->fused_control_tail = true;
+@@ -16131,7 +16221,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 for (int k = 0; k <= ctx->num_additional_fused_ops; ++k) {
+                     for (uint32_t s = 0; s < GGML_MAX_SRC; ++s) {
+                         ggml_tensor *src = cgraph->nodes[i + k]->src[s];
+-                        if (!src || src->op == GGML_OP_NONE) {
++                        // a cast is its own src[1]: that is not a read
++                        if (!src || src->op == GGML_OP_NONE || src == cgraph->nodes[i + k]) {
+                             continue;
+                         }
+                         if (ggml_vk_tensors_overlap(src, dst, op_srcs_fused_elementwise[k])) {
+@@ -16158,6 +16249,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 ctx->fused_hc_post_gate = false;
+                 ctx->fused_clip_rows = false;
+                 ctx->fused_control_tail = false;
++                ctx->fused_rel_bias_mask = false;
+                 ctx->fused_shortconv = false;
+                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
+                 fusion_string = nullptr;
+@@ -16333,7 +16425,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+         }
+         return it->second[0];
+     };
+-    std::map<int, std::array<int, 7>> shortconv_groups; // CONCAT, VIEW, CPY, SSM_CONV, RESHAPE, ADD, SCALE
++    // CONCAT, VIEW, CPY, SSM_CONV, RESHAPE, ADD, SCALE, or the rel_bias_mask_pattern nodes; the last one is the output
++    std::map<int, std::vector<int>> shortconv_groups;
+     std::vector<int> shortconv_root(graph->n_nodes, -1);
+     for (int i = 0; i < graph->n_nodes; ++i) {
+         const ggml_tensor * concat = graph->nodes[i];
+@@ -16362,6 +16455,34 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+         }
+     }
+ 
++    // inkling2 relative position bias: GET_ROWS -> RESHAPE -> PERMUTE -> CONT -> ADD(cast(mask)) -> CPY f16, see rel_bias_mask_pattern
++    for (int i = 0; i < graph->n_nodes; ++i) {
++        if (graph->nodes[i]->op != GGML_OP_GET_ROWS || shortconv_root[i] >= 0) {
++            continue;
++        }
++        const int rshp = sole_consumer(graph->nodes[i], GGML_OP_RESHAPE);
++        const int perm = rshp < 0 ? -1 : sole_consumer(graph->nodes[rshp], GGML_OP_PERMUTE);
++        const int cont = perm < 0 ? -1 : sole_consumer(graph->nodes[perm], GGML_OP_CONT);
++        const int add  = cont < 0 ? -1 : sole_consumer(graph->nodes[cont], GGML_OP_ADD);
++        const int cpy  = add  < 0 ? -1 : sole_consumer(graph->nodes[add],  GGML_OP_CPY);
++        if (cpy < 0 || graph->nodes[add]->src[0] != graph->nodes[cont] || graph->nodes[cpy]->src[0] != graph->nodes[add]) {
++            continue;
++        }
++        auto it = node_index.find(graph->nodes[add]->src[1]);
++        // the cast is its own src[1]: its only other consumer must be the add
++        auto uses = it == node_index.end() ? consumers.end() : consumers.find(graph->nodes[it->second]);
++        if (uses == consumers.end() || graph->nodes[it->second]->op != GGML_OP_CPY || shortconv_root[it->second] >= 0 ||
++            std::count_if(uses->second.begin(), uses->second.end(), [&](int c) { return c != it->second; }) != 1) {
++            continue;
++        }
++        const int cast = it->second;
++        const int root = std::min(cast, i);
++        shortconv_groups[root] = { cast, i, rshp, perm, cont, add, cpy };
++        for (int m : shortconv_groups[root]) {
++            shortconv_root[m] = root;
++        }
++    }
++
+     int first_unused = 0;
+ 
+     // scheduled or zero-compute nodes in [lo, hi)
+@@ -16409,7 +16530,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+                 ggml_tensor * src = graph->nodes[m]->src[s];
+                 if (src && !in_block.count(src)) {
+                     // keep the inputs of the fused node alive until its output is written
+-                    params->add_alloc_dep(params->user_data, src, graph->nodes[g->second[6]]);
++                    params->add_alloc_dep(params->user_data, src, graph->nodes[g->second.back()]);
+                 }
+             }
+         }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/rel_bias_mask.comp b/ggml/src/ggml-vulkan/vulkan-shaders/rel_bias_mask.comp
+new file mode 100644
+index 0000000..14365a5
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/rel_bias_mask.comp
+@@ -0,0 +1,44 @@
++#version 450
++
++#extension GL_EXT_shader_16bit_storage : require
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++
++// Fused per-head attention mask with a relative position bias (inkling2):
++//   kq_b[kv, t, h] = table[h, rel_pos[kv, t], t]   (GET_ROWS, RESHAPE, PERMUTE, CONT)
++//   out[kv, t, h]  = f16(kq_b[kv, t, h] + f32(mask[kv, t]))   (cast of the mask, ADD, cast to f16)
++// The unfused ops round only at the final f16 cast, so one f32 add and one conversion match them.
++// The unfused graph writes three n_kv x n_tokens x n_head f32 tensors; this kernel writes only the f16 output.
++layout (binding = 0) readonly  buffer T {float     data_t[];};   // table [n_head, n_bucket, n_tokens]
++layout (binding = 1) readonly  buffer R {int       data_r[];};   // rel_pos [n_kv, n_tokens]
++layout (binding = 2) readonly  buffer M {float16_t data_m[];};   // mask [n_kv, n_tokens]
++layout (binding = 3) writeonly buffer D {float16_t data_d[];};   // out [n_kv, n_tokens, n_head], contiguous
++
++layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
++
++layout (push_constant) uniform parameter {
++    uint n_kv;  uint n_tokens;  uint n_head;
++    uint t_nb0; uint t_nb1; uint t_nb2;  // table strides in elements
++    uint r_nb0; uint r_nb1;              // rel_pos strides in elements
++    uint m_nb0; uint m_nb1;              // mask strides in elements
++    uint zero;                           // always 0: an optimization fence the compiler cannot fold
++} p;
++
++void main() {
++    const uint kv = gl_GlobalInvocationID.x;
++    const uint t  = gl_GlobalInvocationID.y;
++    if (kv >= p.n_kv || t >= p.n_tokens) {
++        return;
++    }
++
++    const uint  bucket = uint(data_r[kv * p.r_nb0 + t * p.r_nb1]);
++    const float m      = float(data_m[kv * p.m_nb0 + t * p.m_nb1]);
++    const uint  row    = bucket * p.t_nb1 + t * p.t_nb2;
++    const uint  plane  = p.n_kv * p.n_tokens;
++
++    for (uint h = 0; h < p.n_head; ++h) {
++        // the unfused ADD stores the f32 sum before the cast reads it: keep the compiler from
++        // folding the f16 conversion into the add, which rounds some sums differently
++        const float sum = uintBitsToFloat(floatBitsToUint(data_t[row + h * p.t_nb0] + m) ^ p.zero);
++        data_d[kv + t * p.n_kv + h * plane] = float16_t(sum);
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index 699992b..53bf3b9 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1110,6 +1110,7 @@ void process_shaders() {
+ 
+     string_to_spv("clip_rows_f32", "clip_rows.comp", {});
+     string_to_spv("control_tail_f32", "control_tail.comp", {});
++    string_to_spv("rel_bias_mask_f16", "rel_bias_mask.comp", {});
+     string_to_spv("shortconv_f32", "shortconv.comp", {});
+     string_to_spv("mul_mat_smallk_f32", "mul_mat_smallk.comp", {});
+ 
+-- 
+2.56.1
+

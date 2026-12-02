@@ -1,0 +1,370 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Rub=C3=A9n=20Fern=C3=A1ndez?= <129730697+enruben@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 14:53:11 +0100
+Subject: [PATCH 02/25] vulkan: fuse the inkling2 row clip (sqr, sum_rows,
+ sqrt, scale, fill, div, clamp, mul) into one shader
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../ggml-vulkan/ggml-vulkan-push-constants.h  |  11 ++
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |  32 +++++
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 109 +++++++++++++++++-
+ .../ggml-vulkan/vulkan-shaders/clip_rows.comp |  70 +++++++++++
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |   2 +
+ 5 files changed, 221 insertions(+), 3 deletions(-)
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/clip_rows.comp
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index 7a48c08..1e26934 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -713,6 +713,17 @@ struct vk_op_conv_transpose_1d_push_constants {
+     int32_t s0;
+ };
+ 
++struct vk_op_clip_rows_push_constants {
++    uint32_t n_cols;
++    uint32_t n_rows;
++    uint32_t scale_rows;
++    float s;
++    float b;
++    float t;
++    float lo;
++    float hi;
++};
++
+ struct vk_op_snake_push_constants {
+     uint32_t ne0;
+     uint32_t ne1;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 211948e..e3d90e9 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -595,6 +595,36 @@ static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate_edges {
+     { 3, 2, 2 }, // hc_post->src[2] == scale (post)
+ };
+ 
++// x*clamp(t/(sqrt(sum_rows(x*x))*s + b), lo, hi): the row clip of inkling2, optionally after x = mul(a, scale)
++static constexpr std::initializer_list<ggml_op> clip_rows_pattern { GGML_OP_SQR, GGML_OP_SUM_ROWS, GGML_OP_SQRT, GGML_OP_SCALE,
++                                                                    GGML_OP_FILL, GGML_OP_DIV, GGML_OP_CLAMP, GGML_OP_MUL };
++static constexpr std::initializer_list<ggml_op> clip_rows_scaled_pattern { GGML_OP_MUL, GGML_OP_SQR, GGML_OP_SUM_ROWS, GGML_OP_SQRT, GGML_OP_SCALE,
++                                                                           GGML_OP_FILL, GGML_OP_DIV, GGML_OP_CLAMP, GGML_OP_MUL };
++
++static constexpr std::initializer_list<std::array<int, 3>> clip_rows_edges {
++    { 1, 0, 0 }, // sum_rows->src[0] == sqr
++    { 2, 0, 1 }, // sqrt->src[0]     == sum_rows
++    { 3, 0, 2 }, // scale->src[0]    == sqrt
++    { 4, 0, 3 }, // fill->src[0]     == scale
++    { 5, 0, 4 }, // div->src[0]      == fill
++    { 5, 1, 3 }, // div->src[1]      == scale
++    { 6, 0, 5 }, // clamp->src[0]    == div
++    { 7, 1, 6 }, // mul->src[1]      == clamp
++};
++
++static constexpr std::initializer_list<std::array<int, 3>> clip_rows_scaled_edges {
++    { 1, 0, 0 }, // sqr->src[0]      == mul (scale)
++    { 2, 0, 1 }, // sum_rows->src[0] == sqr
++    { 3, 0, 2 }, // sqrt->src[0]     == sum_rows
++    { 4, 0, 3 }, // scale->src[0]    == sqrt
++    { 5, 0, 4 }, // fill->src[0]     == scale
++    { 6, 0, 5 }, // div->src[0]      == fill
++    { 6, 1, 4 }, // div->src[1]      == scale
++    { 7, 0, 6 }, // clamp->src[0]    == div
++    { 8, 0, 0 }, // mul->src[0]      == mul (scale)
++    { 8, 1, 7 }, // mul->src[1]      == clamp
++};
++
+ static constexpr std::initializer_list<std::array<int, 3>> topk_moe_early_softmax_norm_edges {
+     { 1, 0, 0 }, // reshape->src[0]  == softmax
+     { 2, 0, 0 }, // argsort->src[0]  == softmax
+@@ -976,6 +1006,7 @@ struct vk_device_struct {
+     vk_pipeline pipeline_topk_radix_f32;
+     vk_pipeline pipeline_topk_radix_qsa; // qwen4 QSA indexer fusion (f16 mask)
+     vk_pipeline pipeline_sum_rows_f32;
++    vk_pipeline pipeline_clip_rows_f32;
+     vk_pipeline pipeline_cross_entropy_loss_f32, pipeline_cross_entropy_loss_f32_wg512;
+     vk_pipeline pipeline_cross_entropy_loss_back_f32, pipeline_cross_entropy_loss_back_f32_wg512;
+     vk_pipeline pipeline_fwht_f32[num_fwht_pipelines];
+@@ -1367,6 +1398,7 @@ struct ggml_backend_vk_context {
+     // QSA indexer gather+add+top_k fused into one radix-select
+     bool fused_topk_qsa {};
+     bool fused_hc_post_gate {};
++    bool fused_clip_rows {};
+     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
+ 
+     // for GGML_VK_PERF_LOGGER
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 60cebe4..cb1af24 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4023,6 +4023,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     ggml_vk_create_pipeline(device, device->pipeline_argmax_f32, "argmax_f32", argmax_f32_len, argmax_f32_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
+ 
+     ggml_vk_create_pipeline(device, device->pipeline_sum_rows_f32, "sum_rows_f32", sum_rows_f32_len, sum_rows_f32_data, "main", 2, sizeof(vk_op_sum_rows_push_constants), {1, 1, 1}, { device->subgroup_size }, 1, true);
++    ggml_vk_create_pipeline(device, device->pipeline_clip_rows_f32, "clip_rows_f32", clip_rows_f32_len, clip_rows_f32_data, "main", 3, sizeof(vk_op_clip_rows_push_constants), {1, 1, 1}, { device->subgroup_size }, 1, true);
+     ggml_vk_create_pipeline(device, device->pipeline_cross_entropy_loss_f32, "cross_entropy_loss_f32", cross_entropy_loss_f32_len, cross_entropy_loss_f32_data, "main", 3, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_cross_entropy_loss_f32_wg512, "cross_entropy_loss_f32_wg512", cross_entropy_loss_f32_len, cross_entropy_loss_f32_data, "main", 3, sizeof(vk_op_push_constants), {1, 1, 1}, { 512 }, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_cross_entropy_loss_back_f32, "cross_entropy_loss_back_f32", cross_entropy_loss_back_f32_len, cross_entropy_loss_back_f32_data, "main", 4, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
+@@ -13032,6 +13033,46 @@ void ggml_vk_col2im_1d(ggml_backend_vk_context * ctx, vk_context& subctx, const
+     ggml_vk_op_f32(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_COL2IM_1D, std::move(p));
+ }
+ 
++// one workgroup per row, the same reduction as sum_rows
++void ggml_vk_clip_rows_dispatch_fused(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cgraph * cgraph, int node_idx, bool scaled) {
++    const int o = scaled ? 1 : 0;
++    const ggml_tensor * sqr   = cgraph->nodes[node_idx + o];
++    const ggml_tensor * scale = cgraph->nodes[node_idx + o + 3];
++    const ggml_tensor * fill  = cgraph->nodes[node_idx + o + 4];
++    const ggml_tensor * clamp = cgraph->nodes[node_idx + o + 6];
++    ggml_tensor *       dst   = cgraph->nodes[node_idx + o + 7];
++
++    const ggml_tensor * mul0 = scaled ? cgraph->nodes[node_idx] : nullptr;
++    const ggml_tensor * a    = scaled ? mul0->src[0] : sqr->src[0];
++    const ggml_tensor * s    = scaled ? mul0->src[1] : a;
++
++    vk_pipeline pipeline = ctx->device->pipeline_clip_rows_f32;
++    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++
++    vk_op_clip_rows_push_constants pc{};
++    pc.n_cols     = (uint32_t) a->ne[0];
++    pc.n_rows     = (uint32_t) ggml_nrows(a);
++    pc.scale_rows = scaled ? (uint32_t) ggml_nrows(s) : 0;
++    pc.s          = ggml_get_op_params_f32(scale, 0);
++    pc.b          = ggml_get_op_params_f32(scale, 1);
++    pc.t          = ggml_get_op_params_f32(fill, 0);
++    pc.lo         = ggml_get_op_params_f32(clamp, 0);
++    pc.hi         = ggml_get_op_params_f32(clamp, 1);
++
++    std::array<uint32_t, 3> elements;
++    const uint32_t nr = pc.n_rows;
++    if (nr > 262144) {
++        elements = { 512, 512, CEIL_DIV(nr, 262144) };
++    } else if (nr > 512) {
++        elements = { 512, CEIL_DIV(nr, 512), 1 };
++    } else {
++        elements = { nr, 1, 1 };
++    }
++
++    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
++        { ggml_vk_tensor_subbuffer(ctx, a), ggml_vk_tensor_subbuffer(ctx, s), ggml_vk_tensor_subbuffer(ctx, dst) }, pc, elements);
++}
++
+ void ggml_vk_snake_dispatch_fused(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cgraph * cgraph, int node_idx) {
+     const ggml_tensor * mul0 = cgraph->nodes[node_idx + 0];
+     const ggml_tensor * sqr  = cgraph->nodes[node_idx + 2];
+@@ -13557,7 +13598,9 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+ 
+         break;
+     case GGML_OP_MUL:
+-        if (ctx->num_additional_fused_ops) {
++        if (ctx->fused_clip_rows) {
++            ggml_vk_clip_rows_dispatch_fused(ctx, compute_ctx, cgraph, node_idx, true);
++        } else if (ctx->num_additional_fused_ops) {
+             ggml_vk_snake_dispatch_fused(ctx, compute_ctx, cgraph, node_idx);
+         } else {
+             ggml_vk_mul(ctx, compute_ctx, src0, src1, node);
+@@ -13602,7 +13645,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+ 
+         break;
+     case GGML_OP_SQR:
+-        ggml_vk_sqr(ctx, compute_ctx, src0, node);
++        if (ctx->fused_clip_rows) {
++            ggml_vk_clip_rows_dispatch_fused(ctx, compute_ctx, cgraph, node_idx, false);
++        } else {
++            ggml_vk_sqr(ctx, compute_ctx, src0, node);
++        }
+ 
+         break;
+     case GGML_OP_SQRT:
+@@ -15267,6 +15314,42 @@ bool ggml_vk_can_fuse_rms_norm_set_rows(ggml_backend_vk_context * ctx, const str
+     return true;
+ }
+ 
++bool ggml_vk_can_fuse_clip_rows(const struct ggml_cgraph * cgraph, int node_idx, bool scaled) {
++    const auto & pattern = scaled ? clip_rows_scaled_pattern : clip_rows_pattern;
++    const int o = scaled ? 1 : 0;
++    if (!ggml_can_fuse_subgraph(cgraph, node_idx, pattern, { node_idx + o + 7 }) ||
++        !ggml_check_edges(cgraph, node_idx, scaled ? clip_rows_scaled_edges : clip_rows_edges)) {
++        return false;
++    }
++    const ggml_tensor * sqr = cgraph->nodes[node_idx + o];
++    const ggml_tensor * sum = cgraph->nodes[node_idx + o + 1];
++    const ggml_tensor * mul = cgraph->nodes[node_idx + o + 7];
++    const ggml_tensor * x   = sqr->src[0];
++    const ggml_tensor * a   = scaled ? cgraph->nodes[node_idx]->src[0] : x;
++    if (!scaled && mul->src[0] != x) {
++        return false;
++    }
++    // contiguous f32 rows, one sum per row
++    if (a->type != GGML_TYPE_F32 || !ggml_is_contiguous(a) || !ggml_are_same_shape(a, x) || !ggml_are_same_shape(x, mul) ||
++        !ggml_is_contiguous(mul) || mul->type != GGML_TYPE_F32 || sum->ne[0] != 1 || ggml_nrows(sum) != ggml_nrows(x)) {
++        return false;
++    }
++    for (int k = o; k <= o + 7; ++k) {
++        if (cgraph->nodes[node_idx + k]->type != GGML_TYPE_F32) {
++            return false;
++        }
++    }
++    if (scaled) {
++        // the scale repeats over the rows: [n_cols, scale_rows] with n_rows a multiple of scale_rows
++        const ggml_tensor * s = cgraph->nodes[node_idx]->src[1];
++        if (s->type != GGML_TYPE_F32 || !ggml_is_contiguous(s) || s->ne[0] != x->ne[0] ||
++            ggml_nrows(x) % ggml_nrows(s) != 0 || s->ne[1] != x->ne[1] || s->ne[2] != 1 || s->ne[3] != 1) {
++            return false;
++        }
++    }
++    return true;
++}
++
+ bool ggml_vk_can_fuse_snake(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+     GGML_UNUSED(ctx);
+     if (!ggml_can_fuse(cgraph, node_idx, snake_pattern)) {
+@@ -15610,6 +15693,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         ctx->fused_topk_moe_scale = false;
+         ctx->fused_topk_qsa = false;
+         ctx->fused_hc_post_gate = false;
++        ctx->fused_clip_rows = false;
+         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
+         const char *fusion_string {};
+         if (!ctx->device->disable_fusion) {
+@@ -15618,6 +15702,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 ctx->num_additional_fused_ops = num_adds - 1;
+                 fusion_string = "MULTI_ADD";
+                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, true);
++            } else if (ggml_vk_can_fuse_clip_rows(cgraph, i, true) || ggml_vk_can_fuse_clip_rows(cgraph, i, false)) {
++                ctx->num_additional_fused_ops = cgraph->nodes[i]->op == GGML_OP_MUL ? clip_rows_scaled_pattern.size() - 1 : clip_rows_pattern.size() - 1;
++                ctx->fused_clip_rows = true;
++                fusion_string = "CLIP_ROWS";
++                // a row reduction: the output must not alias any input
++                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+             } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_ADD })) {
+                 ctx->num_additional_fused_ops = 2;
+                 fusion_string = "MUL_MAT_ADD_ADD";
+@@ -15852,6 +15942,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 ctx->fused_topk_moe_scale = false;
+                 ctx->fused_topk_qsa = false;
+                 ctx->fused_hc_post_gate = false;
++                ctx->fused_clip_rows = false;
+                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
+                 fusion_string = nullptr;
+             }
+@@ -16123,6 +16214,16 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+             keep_pattern(hc_post_gate_pattern);
+             continue;
+         }
++        if (match_pattern(clip_rows_scaled_pattern, first_unused)) {
++            add_pattern_alloc_deps(clip_rows_scaled_pattern, first_unused + (int) clip_rows_scaled_pattern.size() - 1);
++            keep_pattern(clip_rows_scaled_pattern);
++            continue;
++        }
++        if (match_pattern(clip_rows_pattern, first_unused)) {
++            add_pattern_alloc_deps(clip_rows_pattern, first_unused + (int) clip_rows_pattern.size() - 1);
++            keep_pattern(clip_rows_pattern);
++            continue;
++        }
+ 
+         // First, grab the next unused node.
+         current_set.push_back(first_unused);
+@@ -16163,7 +16264,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+                 match_pattern(rms_norm_mul_rope_view_set_rows_pattern, j) ||
+                 match_pattern(rms_norm_view_set_rows_pattern, j) ||
+                 match_pattern(rope_view_set_rows_pattern, j) ||
+-                match_pattern(hc_post_gate_pattern, j)) {
++                match_pattern(hc_post_gate_pattern, j) ||
++                match_pattern(clip_rows_scaled_pattern, j) ||
++                match_pattern(clip_rows_pattern, j)) {
+                 continue;
+             }
+             bool ok = true;
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/clip_rows.comp b/ggml/src/ggml-vulkan/vulkan-shaders/clip_rows.comp
+new file mode 100644
+index 0000000..c7b7580
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/clip_rows.comp
+@@ -0,0 +1,70 @@
++#version 450
++
++#extension GL_EXT_control_flow_attributes : enable
++
++// Fused row clip: x*clamp(t/(sqrt(sum(x*x))*s + b), lo, hi), optionally with x = a*scale first.
++// The reduction and the arithmetic match the unfused SQR, SUM_ROWS, SQRT, SCALE, FILL, DIV, CLAMP and MUL shaders.
++//   data_a [n_cols, n_rows]      contiguous f32 input
++//   data_s [n_cols, scale_rows]  per row scale, broadcast over the rows (unused when scale_rows == 0)
++//   data_d [n_cols, n_rows]      contiguous f32 output
++layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
++
++layout (binding = 0) readonly  buffer A {float data_a[];};
++layout (binding = 1) readonly  buffer S {float data_s[];};
++layout (binding = 2) writeonly buffer D {float data_d[];};
++
++layout (constant_id = 0) const uint BLOCK_SIZE = 32;
++
++layout (push_constant) uniform parameter {
++    uint n_cols;
++    uint n_rows;
++    uint scale_rows;
++    float s;
++    float b;
++    float t;
++    float lo;
++    float hi;
++} p;
++
++shared float tmp[BLOCK_SIZE];
++
++float load_x(uint row, uint i) {
++    precise float x = data_a[row * p.n_cols + i];
++    if (p.scale_rows != 0) {
++        x = x * data_s[(row % p.scale_rows) * p.n_cols + i];
++    }
++    return x;
++}
++
++void main() {
++    const uint row = gl_WorkGroupID.z * 262144 + gl_WorkGroupID.y * 512 + gl_WorkGroupID.x;
++    const uint col = gl_LocalInvocationID.x;
++
++    if (row >= p.n_rows) { return; }
++
++    tmp[col] = 0.0;
++
++    for (uint i = col; i < p.n_cols; i += BLOCK_SIZE) {
++        const float x = load_x(row, i);
++        precise float sq = x * x;
++        precise float acc = tmp[col] + sq;
++        tmp[col] = acc;
++    }
++
++    barrier();
++    [[unroll]] for (int s = int(BLOCK_SIZE) / 2; s > 0; s >>= 1) {
++        if (col < s) {
++            tmp[col] += tmp[col + s];
++        }
++        barrier();
++    }
++
++    precise float norm = sqrt(tmp[0]);
++    norm = norm * p.s + p.b;
++    precise float f = clamp(p.t / norm, p.lo, p.hi);
++
++    for (uint i = col; i < p.n_cols; i += BLOCK_SIZE) {
++        precise float y = load_x(row, i) * f;
++        data_d[row * p.n_cols + i] = y;
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index e20c947..de69a9a 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1108,6 +1108,8 @@ void process_shaders() {
+     string_to_spv("col2im_1d_f16",  "col2im_1d.comp", {{"DATA_A_F16", "1"},  {"A_TYPE", "float16_t"}, {"D_TYPE", "float16_t"}});
+     string_to_spv("col2im_1d_bf16", "col2im_1d.comp", {{"DATA_A_BF16", "1"}, {"A_TYPE", "uint16_t"},  {"D_TYPE", "uint16_t"}});
+ 
++    string_to_spv("clip_rows_f32", "clip_rows.comp", {});
++
+     string_to_spv("snake_f32",  "snake.comp", {{"DATA_A_F32", "1"},  {"A_TYPE", "float"},     {"D_TYPE", "float"}});
+     string_to_spv("snake_f16",  "snake.comp", {{"DATA_A_F16", "1"},  {"A_TYPE", "float16_t"}, {"D_TYPE", "float16_t"}});
+     string_to_spv("snake_bf16", "snake.comp", {{"DATA_A_BF16", "1"}, {"DATA_D_BF16", "1"}, {"A_TYPE", "uint16_t"},  {"D_TYPE", "uint16_t"}});
+-- 
+2.56.1
+

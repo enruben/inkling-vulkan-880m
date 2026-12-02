@@ -1,0 +1,366 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Rub=C3=A9n=20Fern=C3=A1ndez?= <129730697+enruben@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 08:17:18 +0100
+Subject: [PATCH 14/25] vulkan: fuse the MoE expert reduction (moe_wsum)
+
+The MoE output is MUL(experts, per-expert scale), MUL(., router weights), one
+VIEW per expert and a chain of ADDs. One kernel now reads the expert rows and
+the two row vectors and writes the sum, with a fence after each product and
+partial sum so the result matches the unfused graph bit for bit. This drops
+two n_embd x n_expert_used x n_tokens f32 round trips per MoE layer.
+graph_optimize groups the nodes, since another view can sit between the MULs.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../ggml-vulkan/ggml-vulkan-push-constants.h  |   9 +
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |   3 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 166 +++++++++++++++++-
+ .../ggml-vulkan/vulkan-shaders/moe_wsum.comp  |  49 ++++++
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |   1 +
+ 5 files changed, 226 insertions(+), 2 deletions(-)
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/moe_wsum.comp
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index 0c9a10f..740a8c1 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -739,6 +739,15 @@ struct vk_op_rel_bias_mask_push_constants {
+     uint32_t zero;
+ };
+ 
++struct vk_op_moe_wsum_push_constants {
++    uint32_t ne0; uint32_t n_k; uint32_t ne;
++    uint32_t e_nb1; uint32_t e_nb2;
++    uint32_t s_nb1; uint32_t s_nb2;
++    uint32_t w_nb1; uint32_t w_nb2;
++    uint32_t has_s;
++    uint32_t zero;
++};
++
+ struct vk_op_situ_push_constants {
+     uint32_t ne0; uint32_t ne1; uint32_t ne;
+     uint32_t g_nb1; uint32_t g_nb2;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 9a01c24..6e87df6 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1076,6 +1076,7 @@ struct vk_device_struct {
+     vk_pipeline pipeline_clip_rows_f32;
+     vk_pipeline pipeline_control_tail_f32;
+     vk_pipeline pipeline_situ_f32;
++    vk_pipeline pipeline_moe_wsum_f32;
+     vk_pipeline pipeline_rel_bias_mask;
+     vk_pipeline pipeline_rel_bias_sink;
+     vk_pipeline pipeline_mul_mat_smallk_f32;
+@@ -1474,6 +1475,8 @@ struct ggml_backend_vk_context {
+     bool fused_clip_rows {};
+     bool fused_control_tail {};
+     bool fused_situ {};
++    bool fused_moe_wsum {};
++    bool fused_moe_wsum_s {};
+     bool fused_rel_bias_mask {};
+     bool fused_rel_bias_sink {};
+     bool fused_shortconv {};
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index d43710f..2977c85 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4026,6 +4026,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     ggml_vk_create_pipeline(device, device->pipeline_shortconv_f32, "shortconv_f32", shortconv_f32_len, shortconv_f32_data, "main", 6, sizeof(vk_op_shortconv_push_constants), {256, 1, 1}, {}, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_control_tail_f32, "control_tail_f32", control_tail_f32_len, control_tail_f32_data, "main", 5, sizeof(vk_op_control_tail_push_constants), {256, 1, 1}, {}, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_situ_f32, "situ_f32", situ_f32_len, situ_f32_data, "main", 3, sizeof(vk_op_situ_push_constants), {256, 1, 1}, {}, 1);
++    ggml_vk_create_pipeline(device, device->pipeline_moe_wsum_f32, "moe_wsum_f32", moe_wsum_f32_len, moe_wsum_f32_data, "main", 4, sizeof(vk_op_moe_wsum_push_constants), {256, 1, 1}, {}, 1);
+     if (device->fp16) {
+         ggml_vk_create_pipeline(device, device->pipeline_rel_bias_mask, "rel_bias_mask_f16", rel_bias_mask_f16_len, rel_bias_mask_f16_data, "main", 4, sizeof(vk_op_rel_bias_mask_push_constants), {256, 1, 1}, {}, 1);
+         ggml_vk_create_pipeline(device, device->pipeline_rel_bias_sink, "rel_bias_sink_f16", rel_bias_sink_f16_len, rel_bias_sink_f16_data, "main", 5, sizeof(vk_op_rel_bias_mask_push_constants), {256, 1, 1}, {}, 1);
+@@ -13149,6 +13150,35 @@ void ggml_vk_rel_bias_mask_dispatch_fused(ggml_backend_vk_context * ctx, vk_cont
+         pc, { pc.n_kv, pc.n_tokens, 1 });
+ }
+ 
++// MUL (per-expert scale, optional), MUL (router weight), n_k VIEWs, n_k - 1 ADDs: see ggml_vk_can_fuse_moe_wsum
++void ggml_vk_moe_wsum_dispatch_fused(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cgraph * cgraph, int node_idx) {
++    const bool          has_s   = ctx->fused_moe_wsum_s;
++    const ggml_tensor * mul_w   = cgraph->nodes[node_idx + (has_s ? 1 : 0)];
++    const ggml_tensor * experts = cgraph->nodes[node_idx]->src[0];
++    const ggml_tensor * scale   = has_s ? cgraph->nodes[node_idx]->src[1] : mul_w->src[1];
++    const ggml_tensor * weights = mul_w->src[1];
++    ggml_tensor *       dst     = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
++
++    vk_pipeline pipeline = ctx->device->pipeline_moe_wsum_f32;
++    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++
++    vk_op_moe_wsum_push_constants pc{};
++    pc.ne0   = (uint32_t) dst->ne[0];
++    pc.n_k   = (uint32_t) mul_w->ne[1];
++    pc.ne    = (uint32_t) ggml_nelements(dst);
++    pc.e_nb1 = (uint32_t) (experts->nb[1] / sizeof(float));
++    pc.e_nb2 = (uint32_t) (experts->nb[2] / sizeof(float));
++    pc.s_nb1 = (uint32_t) (scale->nb[1] / sizeof(float));
++    pc.s_nb2 = (uint32_t) (scale->nb[2] / sizeof(float));
++    pc.w_nb1 = (uint32_t) (weights->nb[1] / sizeof(float));
++    pc.w_nb2 = (uint32_t) (weights->nb[2] / sizeof(float));
++    pc.has_s = has_s ? 1 : 0;
++    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
++        { ggml_vk_tensor_subbuffer(ctx, experts), ggml_vk_tensor_subbuffer(ctx, scale),
++          ggml_vk_tensor_subbuffer(ctx, weights), ggml_vk_tensor_subbuffer(ctx, dst) },
++        pc, { pc.ne, 1, 1 });
++}
++
+ void ggml_vk_situ_dispatch_fused(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cgraph * cgraph, int node_idx) {
+     const ggml_tensor * scale_g  = cgraph->nodes[node_idx];
+     const ggml_tensor * capped_g = cgraph->nodes[node_idx + 2];
+@@ -13760,7 +13790,9 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+ 
+         break;
+     case GGML_OP_MUL:
+-        if (ctx->fused_clip_rows) {
++        if (ctx->fused_moe_wsum) {
++            ggml_vk_moe_wsum_dispatch_fused(ctx, compute_ctx, cgraph, node_idx);
++        } else if (ctx->fused_clip_rows) {
+             ggml_vk_clip_rows_dispatch_fused(ctx, compute_ctx, cgraph, node_idx, true);
+         } else if (ctx->num_additional_fused_ops) {
+             ggml_vk_snake_dispatch_fused(ctx, compute_ctx, cgraph, node_idx);
+@@ -15628,6 +15660,71 @@ bool ggml_vk_can_fuse_rel_bias_mask(const ggml_backend_vk_context * ctx, const s
+     return !ggml_vk_tensors_overlap(dst, proj, false) && !ggml_vk_tensors_overlap(dst, sinks, false);
+ }
+ 
++// MoE expert reduction: [MUL(experts, scale)], MUL(., weights), n_k VIEWs of it (one per expert, in order), and the
++// n_k - 1 ADDs that sum them in that order. Returns the number of additional fused ops, 0 if it does not match.
++int ggml_vk_can_fuse_moe_wsum(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx, bool & has_s) {
++    if (!ctx->device->pipeline_moe_wsum_f32 || cgraph->nodes[node_idx]->op != GGML_OP_MUL) {
++        return 0;
++    }
++    const ggml_tensor * first = cgraph->nodes[node_idx];
++    has_s = node_idx + 1 < cgraph->n_nodes && cgraph->nodes[node_idx + 1]->op == GGML_OP_MUL &&
++            cgraph->nodes[node_idx + 1]->src[0] == first;
++    const int           w_idx   = node_idx + (has_s ? 1 : 0);
++    const ggml_tensor * mul_w   = cgraph->nodes[w_idx];
++    const ggml_tensor * experts = first->src[0];
++    const int64_t ne0 = mul_w->ne[0], n_k = mul_w->ne[1], n_t = mul_w->ne[2];
++    // the views and adds follow: 2 * n_k - 1 more nodes
++    if (n_k < 2 || n_k > 8 || w_idx + 2 * n_k - 1 >= cgraph->n_nodes || mul_w->ne[3] != 1) {
++        return 0;
++    }
++    auto is_row_vec = [&](const ggml_tensor * t) {
++        return t->type == GGML_TYPE_F32 && t->ne[0] == 1 && t->ne[1] == n_k && t->ne[2] == n_t && t->ne[3] == 1;
++    };
++    if (experts->type != GGML_TYPE_F32 || mul_w->type != GGML_TYPE_F32 || first->type != GGML_TYPE_F32 ||
++        !ggml_are_same_shape(experts, mul_w) || !ggml_are_same_shape(first, mul_w) || experts->nb[0] != sizeof(float) ||
++        !is_row_vec(mul_w->src[1]) || (has_s && !is_row_vec(first->src[1]))) {
++        return 0;
++    }
++    if ((first->flags & GGML_TENSOR_FLAG_OUTPUT) || (mul_w->flags & GGML_TENSOR_FLAG_OUTPUT) ||
++        (has_s && ggml_node_get_use_count(cgraph, node_idx) != 1) || ggml_node_get_use_count(cgraph, w_idx) != n_k) {
++        return 0;
++    }
++    const ggml_tensor * views[8];
++    for (int64_t k = 0; k < n_k; ++k) {
++        const ggml_tensor * v = cgraph->nodes[w_idx + 1 + k];
++        if (v->op != GGML_OP_VIEW || v->src[0] != mul_w || v->view_src != mul_w || v->view_offs != (size_t) k * mul_w->nb[1] ||
++            v->ne[0] != ne0 || v->ne[1] != n_t || v->ne[2] != 1 || v->ne[3] != 1 || v->nb[1] != mul_w->nb[2] ||
++            (v->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, w_idx + 1 + k) != 1) {
++            return 0;
++        }
++        views[k] = v;
++    }
++    const ggml_tensor * prev = nullptr;
++    for (int64_t k = 1; k < n_k; ++k) {
++        const int           a_idx = (int) (w_idx + n_k + k);
++        const ggml_tensor * add   = cgraph->nodes[a_idx];
++        const ggml_tensor * lhs   = k == 1 ? views[0] : prev;
++        if (add->op != GGML_OP_ADD || add->type != GGML_TYPE_F32 ||
++            !((add->src[0] == lhs && add->src[1] == views[k]) || (add->src[0] == views[k] && add->src[1] == lhs))) {
++            return 0;
++        }
++        if (k < n_k - 1 && ((add->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, a_idx) != 1)) {
++            return 0;
++        }
++        prev = add;
++    }
++    // prev is the output
++    if (!ggml_is_contiguous(prev) || prev->ne[0] != ne0 || prev->ne[1] != n_t || prev->ne[2] != 1 || prev->ne[3] != 1 ||
++        (uint64_t) ggml_nelements(prev) > UINT32_MAX) {
++        return 0;
++    }
++    if (ggml_vk_tensors_overlap(prev, experts, false) || ggml_vk_tensors_overlap(prev, mul_w->src[1], false) ||
++        (has_s && ggml_vk_tensors_overlap(prev, first->src[1], false))) {
++        return 0;
++    }
++    return (int) ((has_s ? 1 : 0) + n_k + (n_k - 1));
++}
++
+ bool ggml_vk_can_fuse_situ(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+     if (!ctx->device->pipeline_situ_f32 ||
+         !ggml_can_fuse_subgraph(cgraph, node_idx, situ_pattern, { node_idx + 8 }) ||
+@@ -16092,7 +16189,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         // the fused result in an elementwise-way. This affects whether the memory for
+         // the src is allowed to overlap the memory for the destination.
+         // The array is sized to handle the largest fusion (asserted later).
+-        bool op_srcs_fused_elementwise[13];
++        bool op_srcs_fused_elementwise[24];
+ 
+         ctx->fused_topk_moe_mode = TOPK_MOE_COUNT;
+         ctx->fused_topk_moe_scale = false;
+@@ -16101,6 +16198,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         ctx->fused_clip_rows = false;
+         ctx->fused_control_tail = false;
+         ctx->fused_situ = false;
++        ctx->fused_moe_wsum = false;
++        ctx->fused_moe_wsum_s = false;
+         ctx->fused_rel_bias_mask = false;
+         ctx->fused_rel_bias_sink = false;
+         ctx->fused_shortconv = false;
+@@ -16136,6 +16235,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 fusion_string = "REL_BIAS_MASK";
+                 // a gather: the output must not alias any input
+                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
++            } else if (int n_wsum = ggml_vk_can_fuse_moe_wsum(ctx, cgraph, i, ctx->fused_moe_wsum_s)) {
++                ctx->num_additional_fused_ops = n_wsum;
++                ctx->fused_moe_wsum = true;
++                fusion_string = "MOE_WSUM";
++                // a thread reads all n_k expert rows of its channel: other offsets than the one it writes
++                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+             } else if (ggml_vk_can_fuse_situ(ctx, cgraph, i)) {
+                 ctx->num_additional_fused_ops = situ_pattern.size() - 1;
+                 ctx->fused_situ = true;
+@@ -16386,6 +16491,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 ctx->fused_clip_rows = false;
+                 ctx->fused_control_tail = false;
+                 ctx->fused_situ = false;
++                ctx->fused_moe_wsum = false;
++                ctx->fused_moe_wsum_s = false;
+                 ctx->fused_rel_bias_mask = false;
+                 ctx->fused_rel_bias_sink = false;
+                 ctx->fused_shortconv = false;
+@@ -16675,6 +16782,61 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+         }
+     }
+ 
++    // MoE expert reduction: [MUL(experts, scale)] -> MUL(., weights) -> one VIEW per expert -> chain of ADDs,
++    // see ggml_vk_can_fuse_moe_wsum. Another view can sit between the two MULs.
++    for (int i = 0; i < graph->n_nodes; ++i) {
++        const ggml_tensor * mul_w = graph->nodes[i];
++        auto uses = consumers.find(mul_w);
++        if (mul_w->op != GGML_OP_MUL || shortconv_root[i] >= 0 || uses == consumers.end() ||
++            mul_w->ne[1] < 2 || mul_w->ne[1] > 8 || (int64_t) uses->second.size() != mul_w->ne[1]) {
++            continue;
++        }
++        const int64_t n_k = mul_w->ne[1];
++        std::vector<int> views(n_k, -1);
++        bool ok = true;
++        for (int v : uses->second) {
++            const ggml_tensor * t = graph->nodes[v];
++            const int64_t k = mul_w->nb[1] ? (int64_t) (t->view_offs / mul_w->nb[1]) : -1;
++            if (t->op != GGML_OP_VIEW || shortconv_root[v] >= 0 || k < 0 || k >= n_k || views[k] >= 0 ||
++                t->view_offs != (size_t) k * mul_w->nb[1]) {
++                ok = false;
++                break;
++            }
++            views[k] = v;
++        }
++        if (!ok) {
++            continue;
++        }
++        std::vector<int> adds;
++        int prev = views[0];
++        for (int64_t k = 1; k < n_k && ok; ++k) {
++            const int add = sole_consumer(graph->nodes[k == 1 ? views[0] : prev], GGML_OP_ADD);
++            if (add < 0 || shortconv_root[add] >= 0 || sole_consumer(graph->nodes[views[k]], GGML_OP_ADD) != add) {
++                ok = false;
++                break;
++            }
++            adds.push_back(add);
++            prev = add;
++        }
++        if (!ok) {
++            continue;
++        }
++        std::vector<int> group;
++        auto first = node_index.find(mul_w->src[0]);
++        if (first != node_index.end() && graph->nodes[first->second]->op == GGML_OP_MUL && shortconv_root[first->second] < 0 &&
++            sole_consumer(graph->nodes[first->second], GGML_OP_MUL) == i) {
++            group.push_back(first->second);
++        }
++        group.push_back(i);
++        group.insert(group.end(), views.begin(), views.end());
++        group.insert(group.end(), adds.begin(), adds.end());
++        const int root = *std::min_element(group.begin(), group.end());
++        shortconv_groups[root] = group;
++        for (int m : group) {
++            shortconv_root[m] = root;
++        }
++    }
++
+     int first_unused = 0;
+ 
+     // scheduled or zero-compute nodes in [lo, hi)
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/moe_wsum.comp b/ggml/src/ggml-vulkan/vulkan-shaders/moe_wsum.comp
+new file mode 100644
+index 0000000..b3a30d9
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/moe_wsum.comp
+@@ -0,0 +1,49 @@
++#version 450
++
++// Fused MoE expert reduction:
++//   out[c, t] = sum_k (e[c, k, t] * s[k, t]) * w[k, t]     (k = 0 .. n_k-1, added in that order)
++// built as MUL (per-expert scale s, optional), MUL (router weight w), n_k VIEWs and n_k-1 ADDs.
++// Every product and partial sum of the unfused graph is an f32 tensor: an optimization fence after each one keeps
++// the compiler from contracting a product into an add (fma) or reordering the sum.
++layout (binding = 0) readonly  buffer E {float data_e[];};   // experts [ne0, n_k, n_t], rows e_nb1, e_nb2 apart
++layout (binding = 1) readonly  buffer S {float data_s[];};   // scale   [1, n_k, n_t] (unused without HAS_S)
++layout (binding = 2) readonly  buffer W {float data_w[];};   // weights [1, n_k, n_t]
++layout (binding = 3) writeonly buffer D {float data_d[];};   // out     [ne0, n_t], contiguous
++
++layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
++
++layout (push_constant) uniform parameter {
++    uint ne0; uint n_k; uint ne;
++    uint e_nb1; uint e_nb2;
++    uint s_nb1; uint s_nb2;
++    uint w_nb1; uint w_nb2;
++    uint has_s;
++    uint zero;   // always 0: an optimization fence the compiler cannot fold
++} p;
++
++float fence(float x) {
++    return uintBitsToFloat(floatBitsToUint(x) ^ p.zero);
++}
++
++float term(uint c, uint k, uint t) {
++    float v = data_e[c + k*p.e_nb1 + t*p.e_nb2];
++    if (p.has_s != 0) {
++        v = fence(v * data_s[k*p.s_nb1 + t*p.s_nb2]);
++    }
++    return fence(v * data_w[k*p.w_nb1 + t*p.w_nb2]);
++}
++
++void main() {
++    const uint i = gl_GlobalInvocationID.y * gl_NumWorkGroups.x * gl_WorkGroupSize.x + gl_GlobalInvocationID.x;
++    if (i >= p.ne) {
++        return;
++    }
++    const uint c = i % p.ne0;
++    const uint t = i / p.ne0;
++
++    float acc = term(c, 0, t);
++    for (uint k = 1; k < p.n_k; ++k) {
++        acc = fence(acc + term(c, k, t));
++    }
++    data_d[i] = acc;
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index bcd3210..a1d8b55 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1111,6 +1111,7 @@ void process_shaders() {
+     string_to_spv("clip_rows_f32", "clip_rows.comp", {});
+     string_to_spv("control_tail_f32", "control_tail.comp", {});
+     string_to_spv("situ_f32", "situ.comp", {});
++    string_to_spv("moe_wsum_f32", "moe_wsum.comp", {});
+     string_to_spv("rel_bias_mask_f16", "rel_bias_mask.comp", {});
+     string_to_spv("rel_bias_sink_f16", "rel_bias_mask.comp", {{"SINK", "1"}});
+     string_to_spv("shortconv_f32", "shortconv.comp", {});
+-- 
+2.56.1
+

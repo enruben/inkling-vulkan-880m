@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Rub=C3=A9n=20Fern=C3=A1ndez?= <129730697+enruben@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 15:08:43 +0100
+Subject: [PATCH 05/25] vulkan: keep the control tail together in
+ graph_optimize; GGML_VK_DUMP_GRAPH debug dump
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp | 27 ++++++++++++++++++++++++++-
+ 1 file changed, 26 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 505df69..3ba6531 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -15584,6 +15584,22 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
+     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+ 
++    // debug: GGML_VK_DUMP_GRAPH=N prints the first graph with N nodes or more, one node per line
++    static const int dump_min = getenv("GGML_VK_DUMP_GRAPH") ? atoi(getenv("GGML_VK_DUMP_GRAPH")) : 0;
++    static int dumped = 0;
++    if (dump_min > 0 && dumped < 2 && cgraph->n_nodes >= dump_min) {
++        dumped++;
++        for (int i = 0; i < cgraph->n_nodes; ++i) {
++            const ggml_tensor * n = cgraph->nodes[i];
++            fprintf(stderr, "GRAPH %d %s %s [%lld,%lld,%lld,%lld] <-", i, ggml_op_desc(n), n->name,
++                    (long long) n->ne[0], (long long) n->ne[1], (long long) n->ne[2], (long long) n->ne[3]);
++            for (int s = 0; s < GGML_MAX_SRC && n->src[s]; ++s) {
++                fprintf(stderr, " %s", n->src[s]->name);
++            }
++            fprintf(stderr, "\n");
++        }
++    }
++
+     ctx->device->diag_cgraph = nullptr;
+     ctx->device->diag_prev_start = -1;
+     ctx->device->diag_prev_end = -1;
+@@ -16315,6 +16331,15 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+                 }
+                 return false;
+             };
++            // the gain tanh of the control tail does not depend on the nodes before it, protect it too
++            auto const &in_control_tail_pattern = [&](int n) -> bool {
++                for (int o = 0; o < (int) control_tail_pattern.size(); ++o) {
++                    if (n - o >= 0 && match_pattern(control_tail_pattern, n - o)) {
++                        return true;
++                    }
++                }
++                return false;
++            };
+             if (match_pattern(topk_moe_early_softmax_norm, j) ||
+                 match_pattern(topk_moe_sigmoid_norm_bias, j) ||
+                 match_pattern(topk_moe_sqrt_softplus_norm_bias, j) ||
+@@ -16330,7 +16355,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+                 match_pattern(hc_post_gate_pattern, j) ||
+                 match_pattern(clip_rows_scaled_pattern, j) ||
+                 match_pattern(clip_rows_pattern, j) ||
+-                match_pattern(control_tail_pattern, j)) {
++                in_control_tail_pattern(j)) {
+                 continue;
+             }
+             bool ok = true;
+-- 
+2.56.1
+

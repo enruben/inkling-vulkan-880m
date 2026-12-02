@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Rub=C3=A9n=20Fern=C3=A1ndez?= <129730697+enruben@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 20:21:07 +0100
+Subject: [PATCH 23/25] vulkan: decode nvfp4 in mul_mat_vec without shared
+ tables or branches
+
+The nvfp4 dequant reads the e4m3 scale through a 256-entry shared LUT that
+every workgroup builds behind a barrier, and the e2m1 values through a
+second shared table. In decode a MUL_MAT_ID workgroup only covers 4 rows of
+one expert, so the setup is paid thousands of times per call, and each row
+iteration waits for its global load before the dependent shared lookups.
+Decoding with ue4m3_to_fp32_build() instead put its early return between the
+loads of consecutive rows as exec-mask branches, with the same effect.
+
+The K_PER_ITER == 8 nvfp4 path now reads the 8 qs bytes as two dwords and
+decodes values and scale with branchless ALU code. The values, products and
+sum order are those of dequantize4(), so the results are bit-identical
+(optim/tools/nvfp4_mmv_test against g16). The loads of all rows of an
+iteration now issue together.
+
+Inkling 2 Mini decode shapes on the Radeon 880M (test-backend-ops perf,
+8 of 128 experts): gate_up 311 -> 298 us (76.8 -> 80.2 GB/s), down
+178 -> 161 us (67.2 -> 74.2 GB/s). The perf cases for these shapes are added.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../vulkan-shaders/mul_mat_vec.comp           | 40 ++++++++++++++++++-
+ tests/test-backend-ops.cpp                    |  6 +++
+ 2 files changed, 44 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec.comp
+index 34be1f7..c300ea6 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec.comp
+@@ -7,6 +7,25 @@
+ 
+ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+ 
++#if defined(DATA_A_NVFP4) && !defined(USE_OCP_FP4)
++// e2m1 nibble -> doubled value as in kvalues_mxfp4, without the shared-memory table:
++// magnitudes {0,1,2,3,4,6,8,12} packed as nibbles, bit 3 is the sign.
++float nvfp4_kv(const uint n) {
++    const int m = int((0xC8643210u >> ((n & 7u) << 2)) & 0xFu);
++    return float((n & 8u) != 0u ? -m : m);
++}
++// ue4m3_to_fp32_build() without the early return, so the compiler emits selects instead of
++// exec-mask branches between the loads of consecutive rows. Same value for every byte.
++float nvfp4_d(const uint u) {
++    const uint e = (u >> 3) & 15u;
++    const uint m = u & 7u;
++    const float sub = float(m) * (1.0 / 512.0);
++    const float nrm = uintBitsToFloat((e + 120u) << 23 | (m << 20));
++    const float d = e == 0u ? sub : nrm;
++    return u == 127u ? 0.0 : d;
++}
++#endif
++
+ #if !defined(DATA_A_F32) && !defined(DATA_A_F16) && !defined(DATA_A_BF16)
+ #define K_PER_ITER 8
+ #else
+@@ -73,7 +92,22 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
+             const uint ib = (ibi + col)/QUANT_K; // block index
+             ibi += p.ncols;
+ 
+-#if K_PER_ITER == 8
++#if K_PER_ITER == 8 && defined(DATA_A_NVFP4) && !defined(USE_OCP_FP4)
++            // iqs is a multiple of 8: this thread reads all 8 qs bytes of sub-block iqs/16 as two dwords and
++            // uses their low (iqs%16 == 0) or high nibbles. Same values, products and sum order as
++            // dequantize4(), without shared-memory tables or branches, so the loads of all rows issue together.
++            const uint sub = iqs >> 4;
++            const uint shift = (iqs & 8) >> 1;
++            const float d = nvfp4_d(uint(data_a[a_offset + ib].d[sub]));
++            const uint q0 = data_a_packed32[a_offset + ib].qs[2*sub    ] >> shift;
++            const uint q1 = data_a_packed32[a_offset + ib].qs[2*sub + 1] >> shift;
++            vec4 v  = vec4(nvfp4_kv( q0        & 0xF), nvfp4_kv((q0 >>  8) & 0xF),
++                           nvfp4_kv((q0 >> 16) & 0xF), nvfp4_kv((q0 >> 24) & 0xF)) * d * 0.5;
++            vec4 v2 = vec4(nvfp4_kv( q1        & 0xF), nvfp4_kv((q1 >>  8) & 0xF),
++                           nvfp4_kv((q1 >> 16) & 0xF), nvfp4_kv((q1 >> 24) & 0xF)) * d * 0.5;
++            const FLOAT_TYPE rowtmp = dot(bv0, v) + dot(bv1, v2);
++            temp[j][n] += rowtmp;
++#elif K_PER_ITER == 8
+             vec4 v = dequantize4(ib, iqs, a_offset);
+             vec4 v2 = dequantize4(ib, iqs+(4/QUANT_R), a_offset);
+ 
+@@ -248,7 +282,9 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+ void main() {
+     const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+ 
+-#ifdef NEEDS_INIT_IQ_SHMEM
++#if defined(DATA_A_NVFP4) && !defined(USE_OCP_FP4)
++    // The nvfp4 path decodes scales and values with ALU: no shared tables to fill.
++#elif defined(NEEDS_INIT_IQ_SHMEM)
+     init_iq_shmem(gl_WorkGroupSize);
+ #endif
+ 
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 91ff4c8..01a93ae 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -14216,6 +14216,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+     }
+ 
+ 
++    // inkling-2-mini decode experts: gate_up (shared input) and down (per-expert input)
++    for (ggml_type type_a : {GGML_TYPE_NVFP4, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_MXFP4}) {
++        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, true,  2304, 1, 2304));
++        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 2304, 1, 1152));
++    }
++
+     // gpt-oss-20b
+     for (int bs : {1, 4, 8, 512}) {
+         for (ggml_type type_a : {GGML_TYPE_MXFP4}) {
+-- 
+2.56.1
+

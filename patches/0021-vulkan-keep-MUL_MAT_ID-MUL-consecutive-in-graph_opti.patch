@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Rub=C3=A9n=20Fern=C3=A1ndez?= <129730697+enruben@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 22:14:41 +0100
+Subject: [PATCH 21/25] vulkan: keep MUL_MAT_ID + MUL consecutive in
+ graph_optimize
+
+Independent nodes scheduled into the same set separated the pair, so the
+MUL_MAT_ID_MUL fusion never applied in a real model graph.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 891fc45..c569c08 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -17295,6 +17295,20 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+                         }
+                     }
+                 }
++                // Keep MUL_MAT_ID + MUL (a per-slot scale, MUL_MAT_ID_MUL) consecutive: independent nodes
++                // scheduled into this set would otherwise land between them
++                if (graph->nodes[j]->op == GGML_OP_MUL_MAT_ID && j + 1 < graph->n_nodes && !used[j + 1] &&
++                    graph->nodes[j + 1]->op == GGML_OP_MUL && graph->nodes[j + 1]->src[0] == graph->nodes[j]) {
++                    const ggml_tensor * scale = graph->nodes[j + 1]->src[1];
++                    bool ready = scale->op == GGML_OP_NONE || used_node_set.find(const_cast<ggml_tensor *>(scale)) != used_node_set.end();
++                    for (int c : current_set) {
++                        ready = ready || graph->nodes[c] == scale;
++                    }
++                    if (ready) {
++                        current_set.push_back(j + 1);
++                        used[j + 1] = true;
++                    }
++                }
+                 // Look for MUL_MAT_ID + ADD_ID + MUL
+                 if (j > 0 &&
+                     graph->nodes[j]->op == GGML_OP_ADD_ID &&
+-- 
+2.56.1
+
