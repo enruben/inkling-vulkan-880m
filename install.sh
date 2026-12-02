@@ -40,15 +40,22 @@ if [ ! -d "$LLAMA_DIR/.git" ]; then
   git clone --filter=blob:none https://github.com/ggml-org/llama.cpp "$LLAMA_DIR"
 fi
 cd "$LLAMA_DIR"
+PATCH_COUNT=$(ls "$HERE"/patches/*.patch | wc -l)
 if git rev-parse -q --verify refs/heads/inkling-vulkan-880m >/dev/null; then
-  echo "Branch inkling-vulkan-880m already exists: skipping the patch step."
+  applied=$(git rev-list --count "$BASE_COMMIT..inkling-vulkan-880m")
+  if [ "$applied" != "$PATCH_COUNT" ]; then
+    die "branch inkling-vulkan-880m has $applied commits over BASE_COMMIT, expected $PATCH_COUNT. It is probably a leftover of a failed run: delete it with 'git branch -D inkling-vulkan-880m' and re-run."
+  fi
+  echo "Branch inkling-vulkan-880m already exists with all $PATCH_COUNT patches: skipping the patch step."
 else
   git fetch -q origin "$BASE_COMMIT" 2>/dev/null || true
   git -c advice.detachedHead=false checkout -q "$BASE_COMMIT"
-  git checkout -q -b inkling-vulkan-880m
-  say "Applying $(ls "$HERE"/patches/*.patch | wc -l) patches"
+  say "Applying $PATCH_COUNT patches"
+  # Create the branch only after every patch applied: a failed run must not leave
+  # an empty branch behind, or the next run would skip the patch step and build unpatched.
   git -c user.name=installer -c user.email=installer@localhost am -q --committer-date-is-author-date "$HERE"/patches/*.patch \
     || { git am --abort; die "a patch did not apply"; }
+  git checkout -q -b inkling-vulkan-880m
 fi
 
 say "Building (Vulkan, Release)"
@@ -65,7 +72,12 @@ fetch() {  # fetch FILE SHA256
   say "Downloading $1"
   curl -fL -C - --retry 5 -o "$f" "$HF/$1"
   echo "Verifying sha256 of $1"
-  echo "$2  $f" | sha256sum -c - && touch "$f.ok"
+  if echo "$2  $f" | sha256sum -c -; then
+    touch "$f.ok"
+  else
+    rm -f "$f"  # drop the corrupt file: a retry must start clean, not resume it
+    die "sha256 mismatch on $1 (the corrupt download was removed; re-run to fetch it again)"
+  fi
 }
 fetch "$MODEL" "$MODEL_SHA"
 fetch "$MMPROJ" "$MMPROJ_SHA"
