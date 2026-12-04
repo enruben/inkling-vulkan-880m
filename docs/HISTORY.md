@@ -1,7 +1,8 @@
 # History of the hill-climb
 
 This is the log of a lossless speed-up of Inkling 2 Mini on llama.cpp's Vulkan backend, on a
-Radeon 880M laptop iGPU. It covers 22 November to 1 December 2026. It lists what was tried, what
+Radeon 880M laptop iGPU. It covers 22 November to 1 December 2026, with an update on 3–4 December (KV turbo, patch
+0026). It lists what was tried, what
 was kept, what was dropped, and why.
 
 ## Setup
@@ -223,7 +224,7 @@ Two new facts changed the picture for drafts that cost nothing (n-gram lookup in
 
 A/B (`ngram_bench.py`, clean run 2026-12-02 with no browser open): four agent-like prompts with thinking off,
 temperature 1.0, 2 repetitions, order ctl-bs, ctl-nobs, ngs16, ngmod, then reversed; RAM ≤ 55 °C before each prompt.
-Speculation crashes with `--backend-sampling` (assert in `common_sampler_clone`), so the n-gram runs use CPU sampling
+Speculation then crashed with `--backend-sampling` (fixed on 2026-12-04 by patch 0026, see KV turbo below), so the n-gram runs use CPU sampling
 and are compared with both controls. Decode tok/s, mean of 4 requests (draft acceptance in brackets):
 
 | Config | rewrite (copy the file) | edit (tool call) | explain (prose about code) | story (prose) |
@@ -272,7 +273,7 @@ explain 15.87, story 16.72, against ctl-nobs 15.87 / 15.87 / 15.86 / 16.78. Shor
 | Idea | Result | Reason |
 |---|---|---|
 | HIP / ROCm (TensorFold route) | HIP pure-read ceiling 80–81 GB/s; best HIP `down` GEMV 163.1 µs vs Vulkan 160 | no bandwidth advantage; the Inkling 2 HIP engine was not merged yet |
-| KV cache q8_0 (lossy) | on g16: decode +5.7 % at 24K, +7.2 % at 40K; prefill −5 %; −1.8 GiB at 48K | greedy output diverges in 5/5 prompts; out of scope |
+| KV cache q8_0 (lossy) | on g16: decode +5.7 % at 24K, +7.2 % at 40K; prefill −5 %; −1.8 GiB at 48K | greedy output diverges in 5/5 prompts; out of scope for the lossless build. Re-measured on the final build and shipped as opt-in `KV_TURBO`: see [KV turbo](#update-2026-12-0304-kv-turbo-opt-in-lossy) |
 | F32 rank-64 weights to f16 (lossy) | estimated +3–4 % decode | not tested; out of scope |
 | Attention Q8_0 → Q6_K (lossy) | estimated +13–25 % decode | requantization; out of scope |
 
@@ -396,9 +397,140 @@ practical ceiling.
 the RAM heats up and the SoC drops to its sustained power limit; decode then runs at 7–11 tok/s,
 and ~18 tok/s only from cold.
 
+## Update 2026-12-03/04: KV turbo (opt-in, lossy)
+
+Long-context decode reads the KV cache on every token. With f16 KV it ran at 15.5 tok/s at 16K and 12.7 at 48K.
+A quantized KV cache reads fewer bytes, **but it changes the output**, so it is not part of the lossless build. It
+is an opt-in switch: `KV_TURBO=1` (q8_0) or `KV_TURBO=q4` (q4_0) in `serve.sh`. The default is unchanged.
+
+Build: the `install.sh` build (25 patches + bf16x + `--backend-sampling`), `-fa on`. Environment as in Final numbers
+(profile `performance`, EC turbo, no browser, RAM ≤ 55 °C before each run). The f16 control is greedy-identical to
+g18, as before.
+
+### Correctness of the quantized path
+
+- **Upstream unit tests:** `test-backend-ops -o FLASH_ATTN_EXT -b Vulkan0` on the patched build: 5693/5693 pass,
+  696 of them with q8_0 or q4_0 K/V.
+- **`fa_rel` does not apply with quantized KV.** With quantized K the relative bias goes through the materialized
+  per-head mask (g9 path) instead of the bias inside flash attention (g16). Forcing the fallback
+  (`GGML_VK_FA_REL_FALLBACK=1`) gives the same greedy output and logprobs as the default q8_0 run (Δ = 0). Part of the
+  prefill loss below comes from this; extending `fa_rel` to quantized K is possible but not done.
+- **GPU sampling:** q8_0 and q4_0 with `--backend-sampling` give the same greedy tokens and logprobs as CPU sampling
+  (Δ = 0).
+
+### Quality
+
+KL divergence against f16 KV, `llama-perplexity --kl-divergence`, 2 chunks of 16,384 tokens (llama.cpp `docs/*.md`
+at `8d60873`, ~16K scored tokens):
+
+| KV cache | Mean KLD | Max KLD | Same top token | RMS Δp | PPL (f16: 2.3592) |
+|---|---:|---:|---:|---:|---:|
+| q8_0 / q8_0 | 0.0030 | 0.59 | 98.5 % | 1.6 % | 2.3591 |
+| q8_0 K / q4_0 V | 0.0062 | 1.36 | 98.0 % | 2.5 % | 2.3589 |
+| q4_0 / q4_0 | 0.0079 | 1.70 | 97.4 % | 2.9 % | 2.3595 |
+
+Greedy (5 prompts × 192 tokens, `equiv.py`, against f16 KV on the same build):
+
+| KV cache | First different token per prompt | Max \|Δlogprob\| before it |
+|---|---|---:|
+| q8_0 | 48, 6, 66, 11, 25 | 0.158 |
+| q4_0 | 26, 6, 90, 11, 24 | 0.215 |
+
+All runs answered the hidden-code retrieval 3/3 at 16K and 48K. The q8_0 divergence points are the same as in the
+first test on 23 Nov (g7), so the patches did not change how q8_0 behaves.
+
+### Speed
+
+Order f16, q8, q4, f16, q8, q4 (then one extra f16, q4 pair). Mean of runs 1 and 2 unless noted.
+
+| Metric | f16 KV | q8_0 KV | q4_0 KV |
+|---|---:|---:|---:|
+| Decode, short | 18.10 | 17.90 (−1.1 %) | 17.90 (−1.1 %) |
+| Prefill 16K | 298.1 | 287.0 (−3.7 %) | 285.1 (−4.4 %) |
+| Decode at 16K | 15.47 | **15.87 (+2.6 %)** | **16.08 (+3.9 %)** |
+| Prefill 48K | 260.3 | 247.6 (−4.9 %) | 231.3 (−11 %) ¹ |
+| Decode at 48K | 12.73 | **13.63 (+7.1 %)** | **13.96 (+9.7 %)** ¹ |
+| Memory after the 48K run | 30.25 GiB | 27.96 GiB (−2.3) | 26.55 GiB (−3.7) |
+
+Raw values: f16 dec48K 12.74 / 12.72 (extra run 12.60); q8 13.62 / 13.63; q4 13.98 / **11.33** / 13.94, prefill 48K
+226.7 / 220.5 / 235.9.
+
+¹ The second q4 run ended with the RAM at 79 °C and decode at 48K fell to 11.33, which looks like the memory slow
+mode (`SYSTEM.md` §4). An extra pair (f16, q4) was run; the q4 48K values above are runs 1 and 3. Both q8 runs ended
+at 82 °C without a visible drop, the f16 runs at 78 °C. The faster decode heats the DIMMs a little more.
+
+Short-context decode loses ~1 %: the KV is small there, and the quantized flash-attention path costs a little more.
+
+### Interactions
+
+- **n-gram speculation with quantized KV** (CPU sampling, `ngram-mod`): works, no crash. The greedy rewrite is
+  identical with and without speculation for q8_0 and q4_0. (With f16 KV the known extra empty header at character
+  52 appears again.) At temperature 1 the speed depends on the text each seed produces, so two seeds per prompt
+  cannot separate an effect of the KV type: rewrite 18.31 tok/s (q8, 45 % accepted) against 46.24 (f16, 70 %), but
+  edit 26.05 (q8) against 25.88 (f16). Not conclusive.
+- **Speculation + `--backend-sampling`:** crashed with f16 and q4_0 KV alike (q8_0 survived one short request by
+  chance), so quantized KV did not make it worse. The crash was **ours**: upstream `8d60873` ran the same test (f16,
+  `--backend-sampling --spec-type ngram-mod`) twice without a crash. Fixed in patch 0026, see below.
+
+### Fix: speculative decoding with GPU sampling (patch 0026)
+
+Two bugs, both from the g30/g31 sampling changes in patch 0025:
+
+1. `common_sampler_clone` (and `_copy`) built the lazy candidates of the last backend-sampled token. In the
+   speculative path they run after the draft batch has replaced the context outputs, so `set_logits()` found no
+   logits: `GGML_ASSERT(logits != nullptr)`. Clone and copy now drop the lazy candidates.
+2. With tools, a lazy grammar can trigger on an accepted draft token. The backend had already sampled the later
+   positions of the batch without the grammar: assert in `common_sampler_sample`. Acceptance now stops at that
+   token, as after a rejected draft, and the server moves the slot to CPU sampling after a speculative accept too.
+
+Checks on the fixed build:
+
+- greedy without speculation identical to g18 (sampling path unchanged);
+- no crash after both fixes: 2 short tests and 3 full bench runs with GPU sampling + `ngram-mod` (f16 ×2, q8_0 ×1).
+  With only the first fix, the `edit` prompt still crashed (bug 2);
+- tool call at temperature 0 (the `edit` prompt) identical with CPU/GPU sampling, with and without `ngram-mod`;
+  temperature-1 tool calls parse in all configs;
+- greedy rewrite identical with GPU and CPU sampling under `ngram-mod` (f16 and q8_0). With f16 both still show the
+  known extra empty header against no speculation; with q8_0 there is no difference.
+- 26 patches applied to `8d60873` give the same source tree as the tested build.
+
+`ngram_bench.py`, f16 KV, temperature 1, alternated GPU/CPU twice, mean of 4 requests (accepted/drafted):
+
+| Config | rewrite | edit | explain | story |
+|---|---:|---:|---:|---:|
+| GPU sampling + `ngram-mod` (0026) | **49.13** (2246/3196) | 20.83 (650/1536) | 16.71 | 17.69 |
+| CPU sampling + `ngram-mod` | 46.15 (2246/3196) | **25.91** (794/1514) | 16.33 | 17.22 |
+| GPU sampling, no speculation (one run) | 16.98 | 16.41 | 16.96 | 17.93 |
+
+On `rewrite` both sample the same text and GPU sampling is 6 % faster. On `edit` the second seed samples a different
+text with GPU sampling (288/576 drafts accepted against 348/565), so the edit gap comes from the text and cannot be
+read as a verification cost. With q8_0 KV (one run each): rewrite 18.78 vs 18.38, edit 24.48 vs 26.07.
+
+Status: speculation and GPU sampling now run together. `ngram-mod` stays experimental (not in `serve.sh`): it still
+loses 1–4 % on prose and its greedy output differs from no speculation with f16 KV.
+
+### Decision
+
+- **Accepted as opt-in:** `KV_TURBO=1` → q8_0 K and V. Best trade-off: +7 % decode at 48K, +2.6 % at 16K, −2.3 GiB,
+  mean KLD 0.003; costs ~1 % short decode and 4–5 % prefill.
+- **Also offered:** `KV_TURBO=q4` → q4_0. More decode at long context and −3.7 GiB, but 2.7× the KLD of q8_0 and
+  −11 % prefill at 48K.
+- **Not offered:** q8_0 K / q4_0 V (KLD only, between the two, no speed run); FP8 KV (`f8_e4m3`) aborts at load on
+  Vulkan, llama.cpp #32315.
+- **Not tried:** TurboQuant KV (`turbo2/3/4`, [TheTom/llama-cpp-turboquant](https://github.com/TheTom/llama-cpp-turboquant)).
+  The fork has no `inkling2_loop` model (checked 2026-12-03, last push 2026-11-23), so a test means porting Inkling 2
+  and the 25 patches into it, or its KV types into this tree. Days of work for a prototype-stage format.
+
+### bf16x on upstream llama.cpp
+
+The bf16x GGUF has the same weights as the original (checked bit for bit, see `hf/`). On upstream `8d60873` it does
+**not** give the same output: greedy diverges in 4 of 5 prompts, max |Δlogprob| 0.21, because upstream's BF16
+prompt matmul rounds the activations to BF16 (the cast of g32 is only in the patches). The patched build gives
+identical output for both files.
+
 ## Commit map
 
-The fork's 25 commits on top of `8d60873` are in `patches/`, in order.
+The fork's 26 commits on top of `8d60873` are in `patches/`, in order.
 
 | Patch | Step | Subject |
 |---|---|---|
@@ -421,6 +553,7 @@ The fork's 25 commits on top of `8d60873` are in `patches/`, in order.
 | 0023 | g17 | NVFP4 decode GEMV without tables or branches |
 | 0024 | g18 | `MIX` |
 | 0025 | g21–g34 | topk_moe, no-cont views, RMS_NORM_CPY, MIX_NORM, CONTROL_TAIL_NORM, DYN_SHORTCONV, backend sampling with lazy grammar, two-level dist, BF16-exact weight cast |
+| 0026 | fix | speculative decoding with backend sampling: no stale lazy candidates in clone/copy; stop draft acceptance when a lazy grammar triggers (2026-12-04) |
 
 The bf16x GGUF is not a patch. It is made by a converter that stores the 168 exact F32 weights
 (`ffn_gate_inp`, `loop_*_ctrl_{down,gain,forget}`) as BF16 and aborts if any value would change.

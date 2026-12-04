@@ -1,0 +1,129 @@
+From 3db79263a8805903a7c4e3221bd11e993c0f602b Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Rub=C3=A9n=20Fern=C3=A1ndez?=
+ <129730697+enruben@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 03:00:15 +0100
+Subject: [PATCH 26/26] common, server: backend sampling with speculative
+ decoding (lazy candidates, lazy grammar)
+
+Two crashes of --backend-sampling with --spec-type, both from the g30/g31 changes of the previous commit:
+
+- common_sampler_clone/copy built the lazy candidates of the last backend-sampled token. In the
+  speculative path they run after the draft batch has replaced the context outputs, so
+  set_logits() found no logits (GGML_ASSERT(logits != nullptr)). Clone and copy now drop the
+  lazy candidates instead; the clone also points cur_p to its own buffer.
+- A lazy grammar that triggers on an accepted draft token left the later positions of the batch
+  sampled by the backend without the grammar (assert in common_sampler_sample). Acceptance now
+  stops there, as after a rejected draft, and the server moves the slot to CPU sampling after a
+  speculative accept too.
+
+Upstream 8d60873 does not have either crash (it disables backend sampling with any grammar and
+builds the candidates eagerly). Greedy output without speculation is unchanged (identical to g18);
+tool calls at temperature 0 are identical with CPU/GPU sampling, with and without ngram-mod.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ common/sampling.cpp             | 32 ++++++++++++++++++++++++++------
+ tools/server/server-context.cpp |  6 ++++++
+ 2 files changed, 32 insertions(+), 6 deletions(-)
+
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index ff4cb846f..47771f880 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -546,10 +546,11 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
+     gsmpl->reset();
+ }
+ 
++// The candidates of a backend-sampled token (lazy_ctx) can only be built before the context decodes again. Clone
++// and copy run in the speculative path after the draft batch has replaced those outputs, so they do not build them:
++// the copy gets no candidates, as if a new token had to be sampled.
+ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
+-    const_cast<common_sampler *>(gsmpl)->materialize();
+-
+-    return new common_sampler {
++    auto * res = new common_sampler {
+         /* .params  = */ gsmpl->params,
+         /* .grmr    = */ llama_sampler_clone(gsmpl->grmr),
+         /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
+@@ -559,6 +560,12 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
+         /* .cur_p   = */ gsmpl->cur_p,
+         /* .rng     = */ gsmpl->rng,
+     };
++    if (gsmpl->lazy_ctx) {
++        res->cur_p = { nullptr, 0, -1, false };
++    } else if (res->cur_p.data) {
++        res->cur_p.data = res->cur.data(); // point to the clone's own buffer
++    }
++    return res;
+ }
+ 
+ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
+@@ -569,8 +576,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
+     GGML_ASSERT((src->grmr == nullptr) == (dst->grmr == nullptr));
+     GGML_ASSERT((src->rbudget == nullptr) == (dst->rbudget == nullptr));
+ 
+-    const_cast<common_sampler *>(src)->materialize();
+-    dst->lazy_ctx = nullptr;
++    dst->lazy_ctx = nullptr; // see common_sampler_clone
+ 
+     llama_sampler_copy(src->grmr,    dst->grmr);
+     llama_sampler_copy(src->rbudget, dst->rbudget);
+@@ -581,6 +587,9 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
+     dst->cur        = src->cur;
+     dst->cur_p      = src->cur_p;
+     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
++    if (src->lazy_ctx) {
++        dst->cur_p = { nullptr, 0, -1, false };
++    }
+     dst->rng        = src->rng;
+     dst->t_total_us = src->t_total_us;
+ }
+@@ -736,8 +745,19 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
+ 
+     const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+ 
++    // a lazy grammar can trigger on an accepted draft token: the backend sampled the later positions of this batch
++    // without it, so stop there. The last accepted token is then decoded again with CPU sampling, as after a
++    // rejected draft (the server moves the slot off the backend sampler when common_sampler_backend_ok() is false).
++    const auto backend_stale = [&](size_t j) {
++        return j > 0 && !common_sampler_backend_ok(gsmpl) && llama_get_sampled_token_ith(ctx, idxs[j]) != LLAMA_TOKEN_NULL;
++    };
++
+     size_t i = 0;
+     for (; i < draft.size(); i++) {
++        if (backend_stale(i)) {
++            return result;
++        }
++
+         const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+ 
+         common_sampler_accept(gsmpl, id, true);
+@@ -751,7 +771,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
+         }
+     }
+ 
+-    if (i == draft.size()) {
++    if (i == draft.size() && !backend_stale(i)) {
+         const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+ 
+         common_sampler_accept(gsmpl, id, true);
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index eb38a063a..a72a1055b 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4920,6 +4920,12 @@ private:
+ 
+                 GGML_ASSERT(accepted.size() >= 1);
+ 
++                // as in the non-speculative path: a lazy grammar that triggered on an accepted token needs CPU sampling
++                // from the next decode on (a restored checkpoint keeps it there, which is always correct)
++                if (!common_sampler_backend_ok(slot.smpl.get())) {
++                    llama_set_sampler(slot.ctx_tgt, slot.id, nullptr);
++                }
++
+                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
+ 
+                 // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
+-- 
+2.56.1
+

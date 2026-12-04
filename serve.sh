@@ -12,8 +12,21 @@ MMPROJ="${MMPROJ-$MODEL_DIR/mmproj-F32.gguf}"   # vision projector; set MMPROJ= 
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8080}"
 CTX="${CTX:-65536}"
-# GPU sampling (+2-3 % decode). Set BACKEND_SAMPLING=0 to use --spec-type (they crash together for now).
+# GPU sampling (+2-3 % decode). Works with --spec-type since patch 0026; BACKEND_SAMPLING=0 samples on the CPU.
 BS=(--backend-sampling); [ "${BACKEND_SAMPLING:-1}" = 0 ] && BS=()
+
+# KV_TURBO (opt-in, LOSSY): quantized KV cache for long contexts. Off by default, so the default stays lossless.
+#   KV_TURBO=1 (or q8): q8_0 K and V -> decode +7 % at 48K, -2.3 GiB, prefill -4..-5 %, mean KLD 0.003
+#   KV_TURBO=q4:        q4_0 K and V -> more memory saved, more loss; see README "KV turbo"
+# FP8 KV (f8_e4m3) aborts on Vulkan (llama.cpp #32315): not offered.
+FA=(-fa auto); KV=()
+case "${KV_TURBO:-0}" in
+  0|"") ;;
+  1|q8) KV=(-ctk q8_0 -ctv q8_0); FA=(-fa on) ;;
+  q4)   KV=(-ctk q4_0 -ctv q4_0); FA=(-fa on) ;;
+  *) echo "KV_TURBO must be 0, 1, q8 or q4 (got: $KV_TURBO)" >&2; exit 1 ;;
+esac
+[ ${#KV[@]} -gt 0 ] && echo "serve.sh: KV_TURBO=$KV_TURBO: quantized KV cache (${KV[1]}), output is NOT lossless" >&2
 
 # Recommended sampling for Inkling 2 (Unsloth / model card): temperature 1.0, no truncation.
 SAMPLING=(--temp 1.0 --top-p 1.0 --top-k 0 --min-p 0.0)
@@ -29,7 +42,8 @@ exec "$LLAMA_DIR/build/bin/llama-server" \
   -m "$MODEL" "${mm[@]}" \
   --alias inkling-2-mini \
   --host "$HOST" --port "$PORT" \
-  --jinja -c "$CTX" -ngl 99 -np 1 -fa auto \
+  --jinja -c "$CTX" -ngl 99 -np 1 "${FA[@]}" \
+  "${KV[@]}" \
   "${BS[@]}" \
   "${SAMPLING[@]}" \
   "$@"

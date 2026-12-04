@@ -8,7 +8,7 @@ changes logprobs by up to ~0.2, which is the same size as switching upstream's o
 
 It has three parts:
 
-1. **A llama.cpp patch series** (`patches/`, 25 commits on top of upstream `8d60873`). It adds fused Vulkan kernels
+1. **A llama.cpp patch series** (`patches/`, 26 commits on top of upstream `8d60873`). It adds fused Vulkan kernels
    for the Inkling 2 graph, a faster NVFP4 decode GEMV and GPU-side sampling.
 2. **A lossless model conversion** (`tools/gguf_bf16_exact.py`). Some F32 weights in the Unsloth GGUF are exact in
    BF16, so storing them as BF16 halves their bytes without changing a single value.
@@ -36,11 +36,38 @@ this repo; each value is the mean of the two runs (48K: one run each).
 
 ¹ The upstream 48K run ended with the RAM at 79 °C (this repo: 77.75 °C), so part of that gap may be thermal.
 
+- Measured with patches 0001–0025. Patch 0026 (2026-12-04) changes only the speculative-decoding path; greedy output
+  without speculation is identical.
 - Decode reaches about 93 % of the memory-bandwidth ceiling (19.4 tok/s at 82 GB/s usable).
 - Measured 2026-12-01/02. Machine: Ryzen AI 9 365, Radeon 880M (12 CU), 2×32 GB DDR5-5600 SO-DIMM, Fedora 44, Mesa RADV.
   Power profile `performance`, EC turbo mode, on AC, lid open, no browser running, RAM ≤ 55 °C before every run.
 - Bench: short decode is the median of 6 × 256 tokens; prefill and decode at 16K/48K use one cold prompt with three
   hidden codes to retrieve.
+
+### KV turbo (opt-in, lossy)
+
+The table above is lossless. `KV_TURBO` quantizes the KV cache: long-context decode gets faster and memory drops, but
+**the output changes** (it is no longer the original model's output bit for bit). Off by default.
+Same build, separate A/B against f16 KV (2026-12-03/04, alternated runs, mean of 2).
+
+| | f16 KV (default) | `KV_TURBO=1` (q8_0) | `KV_TURBO=q4` (q4_0) |
+|---|---:|---:|---:|
+| Decode, short context | 18.10 tok/s | 17.90 (−1 %) | 17.90 (−1 %) |
+| Prefill, 16K prompt | 298.1 tok/s | 287.0 (−4 %) | 285.1 (−4 %) |
+| Decode at 16K context | 15.47 tok/s | **15.87 (+3 %)** | **16.08 (+4 %)** |
+| Prefill, 48K prompt | 260.3 tok/s | 247.6 (−5 %) | 231.3 (−11 %) ² |
+| Decode at 48K context | 12.73 tok/s | **13.63 (+7 %)** | **13.96 (+10 %)** ² |
+| Needle retrieval at 16K / 48K | 3/3, 3/3 | 3/3, 3/3 | 3/3, 3/3 |
+| Memory after the 48K run | 30.25 GiB | 27.96 GiB | 26.55 GiB |
+| Mean KL divergence vs f16 KV | 0 | 0.0030 | 0.0079 |
+| Same top token as f16 KV | 100 % | 98.5 % | 97.4 % |
+
+² One of the q4 48K runs fell into the RAM slow mode (11.33 tok/s at 79 °C); the value is the mean of the other two.
+
+Use it for long sessions where memory or decode speed at 32K+ matters more than exact output: `KV_TURBO=1 ./serve.sh`.
+Greedy divergence points and interactions are in
+[`docs/HISTORY.md`](docs/HISTORY.md#update-2026-12-0304-kv-turbo-opt-in-lossy). FP8 KV is not offered: it aborts on
+Vulkan ([llama.cpp #32315](https://github.com/ggml-org/llama.cpp/issues/32315)).
 
 **Sustained speed depends on RAM temperature.** Under long decode the DDR5 modules reach ~78–80 °C, and the memory can
 enter a throttled state (reads capped near 38 GB/s, decode near 9 tok/s). See [`docs/SYSTEM.md`](docs/SYSTEM.md).
@@ -67,7 +94,8 @@ Options (environment variables):
 | `KEEP_ORIGINAL=0` | keep | delete the original GGUF after conversion |
 | `CTX`, `HOST`, `PORT` | `65536`, `127.0.0.1`, `8080` | server settings (`serve.sh`) |
 | `MMPROJ=` | `mmproj-F32.gguf` | set empty to start without the vision projector |
-| `BACKEND_SAMPLING=0` | on | sample on the CPU (needed for `--spec-type`) |
+| `BACKEND_SAMPLING=0` | on | sample on the CPU instead of the GPU |
+| `KV_TURBO=1` / `q4` | off | **lossy** quantized KV cache (q8_0 / q4_0), see [KV turbo](#kv-turbo-opt-in-lossy) |
 
 ### Before you run: power and RAM temperature
 
@@ -104,15 +132,18 @@ greedy-identical output against the previous step.
 | Scheduling | `graph_optimize` keeps fusable sequences together |
 | Sampling | GPU sampling chain, also with tools; two-level `dist` sampling |
 
-Upstreaming: the patches are specific to the Inkling 2 architecture and to Vulkan. They are published as a series
-so they can be reviewed or ported one by one.
+Upstreaming: most patches are specific to the Inkling 2 graph and to Vulkan; a few are general (NVFP4 decode GEMV,
+MoE expert reduction, GPU sampling with lazy grammars, two-level `dist`). Upstream has changed the Inkling 2 graph
+since `8d60873`, so the series does not rebase mechanically. Classification and draft PR texts:
+[`docs/UPSTREAM.md`](docs/UPSTREAM.md). No PR has been sent.
 
 ## Known limits
 
 - Tested only on the Radeon 880M. Other RDNA 3.5 iGPUs (890M, Strix Halo) should work but are not measured.
-- Speculative decoding crashes with `--backend-sampling` (assert in `common_sampler_clone`).
+- Speculative decoding with `--backend-sampling` crashed in earlier versions of this repo (our own bug, fixed in
+  patch 0026). With 0026 both work together; tested with `ngram-mod` only.
 - **Experimental:** n-gram speculation speeds up copy-heavy agent output: rewriting a file 2.7× (46 vs 17 tok/s),
-  edit tool calls +58 %, with a ~3–5 % loss on plain prose. Try `BACKEND_SAMPLING=0 ./serve.sh --spec-type ngram-mod`. Not the default yet: one greedy difference is unexplained. Numbers in
+  edit tool calls +58 %, with a ~3–5 % loss on plain prose. Try `./serve.sh --spec-type ngram-mod`. Not the default yet: one greedy difference is unexplained. Numbers in
   [`docs/HISTORY.md`](docs/HISTORY.md#update-2026-12-01-n-gram-speculation-works-for-copy-heavy-output).
 - The patch series targets upstream commit `8d60873`. Newer upstream versions may need a rebase.
 
