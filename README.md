@@ -8,7 +8,7 @@ changes logprobs by up to ~0.2, which is the same size as switching upstream's o
 
 It has three parts:
 
-1. **A llama.cpp patch series** (`patches/`, 26 commits on top of upstream `8d60873`). It adds fused Vulkan kernels
+1. **A llama.cpp patch series** (`patches/`, 27 commits on top of upstream `8d60873`). It adds fused Vulkan kernels
    for the Inkling 2 graph, a faster NVFP4 decode GEMV and GPU-side sampling.
 2. **A lossless model conversion** (`tools/gguf_bf16_exact.py`). Some F32 weights in the Unsloth GGUF are exact in
    BF16, so storing them as BF16 halves their bytes without changing a single value.
@@ -32,12 +32,14 @@ this repo; each value is the mean of the two runs (48K: one run each).
 | Prefill, 48K prompt | 94.9 tok/s | **263.8 tok/s** | +178 % |
 | Decode at 48K context | 8.2 tok/s | **12.78 tok/s** | +56 % ¹ |
 | Needle retrieval at 16K / 48K | 3/3, 3/3 | 3/3, 3/3 | |
-| Memory after the 48K run | 29.81 GiB | 30.24 GiB | +0.4 GiB |
+| Memory after the 48K run | 29.81 GiB | **23.58 GiB** ³ | −6.2 GiB |
 
 ¹ The upstream 48K run ended with the RAM at 79 °C (this repo: 77.75 °C), so part of that gap may be thermal.
+³ With patch 0027 (2026-12-04), which keeps the relative bias out of the graph. Before it: 30.24 GiB. The other rows did
+not change (A/B in [`docs/HISTORY.md`](docs/HISTORY.md#update-2026-12-04-the-relative-bias-leaves-the-graph-patch-0027)).
 
-- Measured with patches 0001–0025. Patch 0026 (2026-12-04) changes only the speculative-decoding path; greedy output
-  without speculation is identical.
+- Measured with patches 0001–0025 (memory: 0001–0027). Patch 0026 changes only the speculative-decoding path, and
+  0027 only where the attention bias lives; greedy output is identical with both.
 - Decode reaches about 93 % of the memory-bandwidth ceiling (19.4 tok/s at 82 GB/s usable).
 - Measured 2026-12-01/02. Machine: Ryzen AI 9 365, Radeon 880M (12 CU), 2×32 GB DDR5-5600 SO-DIMM, Fedora 44, Mesa RADV.
   Power profile `performance`, EC turbo mode, on AC, lid open, no browser running, RAM ≤ 55 °C before every run.
@@ -58,11 +60,13 @@ Same build, separate A/B against f16 KV (2026-12-03/04, alternated runs, mean of
 | Prefill, 48K prompt | 260.3 tok/s | 247.6 (−5 %) | 231.3 (−11 %) ² |
 | Decode at 48K context | 12.73 tok/s | **13.63 (+7 %)** | **13.96 (+10 %)** ² |
 | Needle retrieval at 16K / 48K | 3/3, 3/3 | 3/3, 3/3 | 3/3, 3/3 |
-| Memory after the 48K run | 30.25 GiB | 27.96 GiB | 26.55 GiB |
+| Memory after the 48K run ³ | 23.58 GiB | 21.29 GiB | not re-measured |
 | Mean KL divergence vs f16 KV | 0 | 0.0030 | 0.0079 |
 | Same top token as f16 KV | 100 % | 98.5 % | 97.4 % |
 
 ² One of the q4 48K runs fell into the RAM slow mode (11.33 tok/s at 79 °C); the value is the mean of the other two.
+³ With patch 0027; before it 30.25 / 27.96 / 26.55 GiB. 0027 also lets the q8_0/q4_0 prefill compute the bias inside
+flash attention; one q8_0 run gave 289.9 / 242.4 tok/s at 16K / 48K (other rows measured before 0027).
 
 Use it for long sessions where memory or decode speed at 32K+ matters more than exact output: `KV_TURBO=1 ./serve.sh`.
 Greedy divergence points and interactions are in
@@ -128,7 +132,7 @@ greedy-identical output against the previous step.
 | Graph | share the normalized block stack across `mix()`; read the depth stack through a view instead of a concat |
 | Fused kernels | row clip, loop control tail, short convolution (static and dynamic taps), relative position bias mask + sink, MoE `situ` activation, MoE expert reduction, `mix()` of one token in one dispatch |
 | Matmul | small-K f32 matmul with the same summation order as `mul_mat_vec`; NVFP4 per-expert scale inside `MUL_MAT_ID`; NVFP4 decode GEMV without shared tables or branches |
-| Attention | relative bias computed inside the coopmat1 flash attention |
+| Attention | relative bias computed inside the coopmat1 flash attention; no per-head bias mask in the graph (−6.7 GiB at 64K), also with a quantized KV cache |
 | Scheduling | `graph_optimize` keeps fusable sequences together |
 | Sampling | GPU sampling chain, also with tools; two-level `dist` sampling |
 

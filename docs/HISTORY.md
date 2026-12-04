@@ -415,6 +415,8 @@ g18, as before.
   per-head mask (g9 path) instead of the bias inside flash attention (g16). Forcing the fallback
   (`GGML_VK_FA_REL_FALLBACK=1`) gives the same greedy output and logprobs as the default q8_0 run (Δ = 0). Part of the
   prefill loss below comes from this; extending `fa_rel` to quantized K is possible but not done.
+  *(Corrected 2026-12-04: the cause was not the quantized K. The model code found the flash attention only through
+  `src[0]`, and with a quantized cache the V rotation sits in between. Patch 0027 fixes the search; see below.)*
 - **GPU sampling:** q8_0 and q4_0 with `--backend-sampling` give the same greedy tokens and logprobs as CPU sampling
   (Δ = 0).
 
@@ -528,9 +530,57 @@ The bf16x GGUF has the same weights as the original (checked bit for bit, see `h
 prompt matmul rounds the activations to BF16 (the cast of g32 is only in the patches). The patched build gives
 identical output for both files.
 
+## Update 2026-12-04: the relative bias leaves the graph (patch 0027)
+
+Measuring upstream `master` (`a274a39`, unpatched) against this build showed upstream using 6.5 GiB less memory with
+the same model and KV sizes. The difference was all in the Vulkan compute buffer: **7117 MiB here, 353 MiB upstream.**
+
+Cause: the Inkling 2 graph built the relative-position bias as a tensor of n_kv × n_tokens × n_head (gather, permute,
+add to the mask, cast to F16), with F32 intermediates. The scheduler reserves it for the worst case, a 512-token
+ubatch at 64K context. Patch 0022 (`fa_rel`) already computed the bias inside flash attention, but the tensor stayed in
+the graph, so its memory was reserved anyway. Upstream passes a compact bias to flash attention
+(#32740, #33178, #32898) and never builds it.
+
+Patch 0027:
+
+- With flash attention on a Vulkan device and one stream, the graph gives flash attention only the base mask and the
+  bias sources (`src[6..9]`, with `src[3] == src[8]`). No per-head mask in the graph.
+- The flipped coopmat1 shader computes the bias (`fa_rel`, unchanged). Any other path (decode, other tiles) writes the
+  per-head mask into a backend scratch buffer right before that flash attention. The scratch grows only when needed.
+- The flash attention node is now found through every source. With a quantized KV cache the V rotation
+  (`llama_mul_mat_hadamard`) hid it, so `fa_rel` never applied there. Now q8_0/q4_0 prefill uses it too.
+- `LLAMA_INKLING2_REL_MASK=1` keeps the old materialized mask. The CPU flash attention aborts on the compact form
+  instead of ignoring the bias.
+
+Checks (same session, alternated runs):
+
+| | before 0027 | with 0027 |
+|---|---:|---:|
+| Vulkan compute buffer, 64K context | 7117 MiB | 439 MiB |
+| Server memory, f16 KV | 30.26 GiB | **23.58 GiB** |
+| Server memory, q8_0 KV | — | 21.29 GiB |
+| Decode, short context | 17.80 / 17.84 | 17.77 / 17.75 |
+| Prefill 16K | 291.4 / 290.9 | 290.4 / 291.8 |
+| Prefill 48K | 247.9 / 244.0 | 244.4 / 242.0 |
+| Decode at 48K ¹ | 9.79 / 12.26 | 10.77 / 12.43 |
+| Needles 16K / 48K | 3/3, 3/3 | 3/3, 3/3 |
+
+¹ Every 48K run ended with the RAM at 79 °C, so this row is thermal noise.
+
+- Greedy output identical (Δlogprob = 0) to the build before 0027: f16 and q8_0 KV, the 3K-token equivalence prompt
+  and a 16K-token document, forced fallback (`GGML_VK_FA_REL_FALLBACK=1`) and the old path
+  (`LLAMA_INKLING2_REL_MASK=1`). With q8_0 the bias now comes from the shader and the output is still identical.
+- Op counts in decode (perf logger): only the `REL_BIAS_SINK` fusion disappears; every other fusion is unchanged.
+- One q8_0 run: prefill 16K 289.9, 48K 242.4 tok/s, so the q8_0 prefill gap to f16 is now within noise
+  (it was −4/−5 %). Not repeated.
+- 27 patches applied to `8d60873` give the same source tree as the tested build.
+
+Upstream `a274a39` in the same session, for reference: decode short 14.94, prefill 16K 200, decode 16K 13.07,
+prefill 48K 136, decode 48K 6.25 tok/s, 23.7 GiB. Its 48K decode is half of ours; cause not investigated.
+
 ## Commit map
 
-The fork's 26 commits on top of `8d60873` are in `patches/`, in order.
+The fork's 27 commits on top of `8d60873` are in `patches/`, in order.
 
 | Patch | Step | Subject |
 |---|---|---|
@@ -554,6 +604,7 @@ The fork's 26 commits on top of `8d60873` are in `patches/`, in order.
 | 0024 | g18 | `MIX` |
 | 0025 | g21–g34 | topk_moe, no-cont views, RMS_NORM_CPY, MIX_NORM, CONTROL_TAIL_NORM, DYN_SHORTCONV, backend sampling with lazy grammar, two-level dist, BF16-exact weight cast |
 | 0026 | fix | speculative decoding with backend sampling: no stale lazy candidates in clone/copy; stop draft acceptance when a lazy grammar triggers (2026-12-04) |
+| 0027 | memory | relative bias only in the flash attention sources, no per-head mask in the graph: −6.7 GiB (2026-12-04) |
 
 The bf16x GGUF is not a patch. It is made by a converter that stores the 168 exact F32 weights
 (`ffn_gate_inp`, `loop_*_ctrl_{down,gain,forget}`) as BF16 and aborts if any value would change.

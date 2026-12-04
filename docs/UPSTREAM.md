@@ -1,6 +1,7 @@
 # Upstream plan
 
 Which of the 26 patches can go to llama.cpp, in what form, and what upstream already did in the meantime.
+Patch 0027 (2026-12-04) came later and is in the table too.
 Nothing here has been sent. No PR is open.
 
 Checked on 2026-12-03 against upstream `master` at `8c9895f` (2026-12-03), **336 commits** after our base `8d60873`.
@@ -82,6 +83,7 @@ Classes: **G** general (any model/backend user benefits), **I** Inkling 2 specif
 | 0025 | backend sampling with a lazy grammar, lazy candidates | G | PR E |
 | 0025 | two-level `dist` count | G | PR F |
 | 0026 | speculative decoding with backend sampling: no stale lazy candidates, stop at a lazy-grammar trigger | G | part of PR E (fixes bugs that only exist with 0025's sampling changes) |
+| 0027 | relative bias only in the FA sources, scratch mask for the other paths (−6.7 GiB) | S | upstream's compact/indexed bias (#32740, #33178, #32898) does the same; only the FA-search fix (V rotation) may matter upstream |
 | 0025 | BF16-exact weights cast back to F32 for batches | X (for now) | local workaround for the bf16x GGUF; the general fix would be an F32-accurate BF16 `mul_mm` path, which needs a discussion first |
 
 ## Draft PRs (general ones)
