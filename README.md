@@ -27,16 +27,21 @@ this repo; each value is the mean of the two runs (48K: one run each).
 | | Upstream llama.cpp Vulkan | This repo | Change |
 |---|---:|---:|---:|
 | Decode, short context | 14.25 tok/s | **18.11 tok/s** | +27 % |
-| Prefill, 16K prompt | 139.7 tok/s | **302.3 tok/s** | +116 % |
+| Prefill, 16K prompt | 139.7 tok/s | **320.7 tok/s** ⁴ | +130 % |
 | Decode at 16K context | 12.22 tok/s | **15.53 tok/s** | +27 % |
-| Prefill, 48K prompt | 94.9 tok/s | **263.8 tok/s** | +178 % |
+| Prefill, 48K prompt | 94.9 tok/s | **276.3 tok/s** ⁴ | +191 % |
 | Decode at 48K context | 8.2 tok/s | **12.78 tok/s** | +56 % ¹ |
 | Needle retrieval at 16K / 48K | 3/3, 3/3 | 3/3, 3/3 | |
-| Memory after the 48K run | 29.81 GiB | **23.58 GiB** ³ | −6.2 GiB |
+| Memory after the 48K run | 29.81 GiB | **25.41 GiB** ³ ⁴ | −4.4 GiB |
 
 ¹ The upstream 48K run ended with the RAM at 79 °C (this repo: 77.75 °C), so part of that gap may be thermal.
 ³ With patch 0027 (2026-12-04), which keeps the relative bias out of the graph. Before it: 30.24 GiB. The other rows did
 not change (A/B in [`docs/HISTORY.md`](docs/HISTORY.md#update-2026-12-04-the-relative-bias-leaves-the-graph-patch-0027)).
+⁴ With `-ub 2048`, the `serve.sh` default since 2026-12-05: mean of 4 runs, against 3 alternated runs of `-ub 512`
+(291.2 / 250.8 tok/s, 23.58 GiB). Decode and needles did not change. Prompts that fit in one batch give identical
+output; longer prompts are split differently, and the mean KL divergence against `-ub 512` (0.0028) equals what
+`-ub 256` gives, so it is rounding, not loss
+([`docs/HISTORY.md`](docs/HISTORY.md#update-2026-12-05-prompt-batch-of-2048-tokens)).
 
 - Measured with patches 0001–0025 (memory: 0001–0027). Patch 0026 changes only the speculative-decoding path, and
   0027 only where the attention bias lives; greedy output is identical with both.
@@ -55,7 +60,7 @@ Same build, separate A/B against f16 KV (2026-12-03/04, alternated runs, mean of
 | | f16 KV (default) | `KV_TURBO=1` (q8_0) | `KV_TURBO=q4` (q4_0) |
 |---|---:|---:|---:|
 | Decode, short context | 18.10 tok/s | 17.90 (−1 %) | 17.90 (−1 %) |
-| Prefill, 16K prompt | 298.1 tok/s | 287.0 (−4 %) | 285.1 (−4 %) |
+| Prefill, 16K prompt ⁵ | 298.1 tok/s | 287.0 (−4 %) | 285.1 (−4 %) |
 | Decode at 16K context | 15.47 tok/s | **15.87 (+3 %)** | **16.08 (+4 %)** |
 | Prefill, 48K prompt | 260.3 tok/s | 247.6 (−5 %) | 231.3 (−11 %) ² |
 | Decode at 48K context | 12.73 tok/s | **13.63 (+7 %)** | **13.96 (+10 %)** ² |
@@ -67,6 +72,8 @@ Same build, separate A/B against f16 KV (2026-12-03/04, alternated runs, mean of
 ² One of the q4 48K runs fell into the RAM slow mode (11.33 tok/s at 79 °C); the value is the mean of the other two.
 ³ With patch 0027; before it 30.25 / 27.96 / 26.55 GiB. 0027 also lets the q8_0/q4_0 prefill compute the bias inside
 flash attention; one q8_0 run gave 289.9 / 242.4 tok/s at 16K / 48K (other rows measured before 0027).
+⁵ Measured with `-ub 512`. The KL divergence of q8_0 (0.0030) is close to the rounding floor of a batch-size change
+(0.0028, see ⁴ above), so at this corpus size q8_0 is hard to tell apart from rounding; q4_0 (0.0079) is clearly above it.
 
 Use it for long sessions where memory or decode speed at 32K+ matters more than exact output: `KV_TURBO=1 ./serve.sh`.
 Greedy divergence points and interactions are in
@@ -100,6 +107,7 @@ Options (environment variables):
 | `MMPROJ=` | `mmproj-F32.gguf` | set empty to start without the vision projector |
 | `BACKEND_SAMPLING=0` | on | sample on the CPU instead of the GPU |
 | `KV_TURBO=1` / `q4` | off | **lossy** quantized KV cache (q8_0 / q4_0), see [KV turbo](#kv-turbo-opt-in-lossy) |
+| `UBATCH` | `2048` | prompt batch size; `512` saves 1.8 GiB and costs ~9 % of prefill |
 
 ### Before you run: power and RAM temperature
 

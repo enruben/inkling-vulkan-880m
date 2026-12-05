@@ -578,6 +578,41 @@ Checks (same session, alternated runs):
 Upstream `a274a39` in the same session, for reference: decode short 14.94, prefill 16K 200, decode 16K 13.07,
 prefill 48K 136, decode 48K 6.25 tok/s, 23.7 GiB. Its 48K decode is half of ours; cause not investigated.
 
+## Update 2026-12-05: prompt batch of 2048 tokens
+
+`-ub 1024` was rejected twice in November: +5 % prefill at 16K, but −31 % at 48K and +7 GiB. The cause was the
+per-head bias mask, which grows with the batch. Patches 0022 and 0027 removed it, so the option was measured again on
+the 0027 build. Alternated runs at 48K, RAM ≤ 55 °C before each run:
+
+| | `-ub 512` (3 runs) | `-ub 1024` | `-ub 2048` (4 runs) | `-ub 4096` ¹ |
+|---|---:|---:|---:|---:|
+| Prefill 16K | 289.9–292.7 | 307.8 | **318.6–322.6** | 325.1 |
+| Prefill 48K | 246.2–254.1 | 268.0 | **275.1–277.8** | 281.7 |
+| Decode, short context | 17.70–17.86 | 17.74 | 17.76–17.88 | 17.79 |
+| Needles 16K / 48K | 3/3, 3/3 | 3/3, 3/3 | 3/3, 3/3 | 3/3, 3/3 |
+| Server memory | 23.58 GiB | 24.17 GiB | 25.41 GiB | 27.81 GiB |
+
+¹ With `-b 4096`; one run, against a `-ub 2048` neighbour at 325.7 / 280.3: no gain for +2.4 GiB.
+
+- `-ub 2048` beats all three `-ub 512` controls by +8.7 % at 16K and 48K. The expert matmul reads all expert weights
+  once per batch, so a larger batch reads them fewer times per token.
+- Quality (`llama-perplexity`, two 16K chunks, against `-ub 512`): `-ub 256` mean KLD 0.00276, same top token 98.58 %;
+  `-ub 1024` 0.00275 / 98.57 %; `-ub 2048` 0.00277 / 98.54 %. PPL 2.3592 (512) and 2.3584 (2048). A larger batch is
+  as far from `-ub 512` as a smaller one: the difference is the order of sums across batches, not an approximation.
+- Greedy: the four short equivalence prompts (one batch) are identical. The 3K-token document diverges at token 165 of
+  192; the 16K document gives the same tokens.
+- `serve.sh` now passes `-b 2048 -ub 2048` (`UBATCH=512` restores the old default).
+
+Also tried in this round:
+
+- **vec4 stores in the int8 coopmat1 matmul epilogue** (port of the store part of halo-box/strix-llama.cpp#162):
+  bit-exact (unit tests, `test-backend-ops` MUL_MAT 2636/2636 and MUL_MAT_ID 1197/1197, identical greedy output), but
+  +0.5–1.1 % prefill with `-ub 512` and `-ub 2048`, inside the noise. Rejected; not in `patches/`.
+- **A row-list prepass for `MUL_MAT_ID`** (strix-halo-llamacpp `vulkan-mmid-rowlists`): already in the base commit
+  (the tile list in the `RowMap` binding).
+- **Dequantize the quantized KV once before flash attention** (#25494): no gap left after 0027; q8_0 prefill already
+  matches f16.
+
 ## Commit map
 
 The fork's 27 commits on top of `8d60873` are in `patches/`, in order.

@@ -28,6 +28,10 @@ case "${KV_TURBO:-0}" in
 esac
 [ ${#KV[@]} -gt 0 ] && echo "serve.sh: KV_TURBO=$KV_TURBO: quantized KV cache (${KV[1]}), output is NOT lossless" >&2
 
+# Prompt batch of 2048 tokens: prefill +10 % at 16K and 48K for +1.8 GiB; no loss (README "Results").
+# UBATCH=512 gives the llama.cpp default.
+UB=(-b "${UBATCH:-2048}" -ub "${UBATCH:-2048}")
+
 # Recommended sampling for Inkling 2 (Unsloth / model card): temperature 1.0, no truncation.
 SAMPLING=(--temp 1.0 --top-p 1.0 --top-k 0 --min-p 0.0)
 
@@ -42,7 +46,7 @@ exec "$LLAMA_DIR/build/bin/llama-server" \
   -m "$MODEL" "${mm[@]}" \
   --alias inkling-2-mini \
   --host "$HOST" --port "$PORT" \
-  --jinja -c "$CTX" -ngl 99 -np 1 "${FA[@]}" \
+  --jinja -c "$CTX" -ngl 99 -np 1 "${FA[@]}" "${UB[@]}" \
   "${KV[@]}" \
   "${BS[@]}" \
   "${SAMPLING[@]}" \
